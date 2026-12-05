@@ -1,8 +1,11 @@
 {
-  "username": "AyaanXCloudTest",
+  "username": "AyaanXBot2",
   "botNames": [
-    "AyaanXCloudTest"
+    "AyaanXBot1",
+    "AyaanXBot2",
+    "AyaanXBot3",
+    "AyaanXBot4"
   ],
-  "rotationDueAt": 0,
+  "rotationDueAt": 1796487607174,
   "grind": null
 }
