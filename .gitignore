@@ -1,0 +1,8 @@
+node_modules/
+logs/
+state.json
+biomes.json
+cmd.txt
+gemini_key.txt
+*.log
+.DS_Store
