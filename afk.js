@@ -1,0 +1,3679 @@
+const mineflayer = require('mineflayer');
+const { Vec3 } = require('vec3');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const net = require('net');
+
+const DIR = __dirname;
+const LOG_DIR = path.join(DIR, 'logs');
+if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+const LOG_FILE = path.join(LOG_DIR, 'afk.log');
+const STATE_FILE = path.join(DIR, 'state.json');
+// Game me baith ke likhne ke bina command dene ke liye: is file me line likho, bot chalayega.
+const CMD_FILE = path.join(DIR, 'cmd.txt');
+// Bot jahan jahan ghuma, wahan ke biome + coords yahan yaad rakhega.
+const BIOMES_FILE = path.join(DIR, 'biomes.json');
+
+const CONFIG = {
+  host: 'LoLSmpReunited.aternos.me',
+  port: 24464,
+  username: '',
+  auth: 'offline',
+  version: '1.21.11',
+  reconnectDelay: 15000,
+  offlineRetryDelay: 30000,
+  actionInterval: 45000,
+  watchdogTimeout: 120000,
+
+  // 4 bots: AyaanXBot1..4, har 3 ghante naam rotate hota hai aur bot naye naam se reconnect karta hai.
+  botCount: 4,
+  botNames: [],
+  rotationIntervalMs: 3 * 60 * 60 * 1000,
+  rotationReconnectDelay: 4000,
+
+  chatCooldownMs: 1200,
+  maxReplyLength: 220,
+  aiTimeoutMs: 12000,
+  // Ye models is key pe tested hain (free tier pe available). Purane 2.5 models naye keys pe 404 dete hain.
+  geminiModels: ['gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-3.5-flash'],
+  geminiKeyPaths: [
+    path.join(DIR, 'gemini_key.txt'),
+    'C:\\Users\\aagam\\opencode-voice\\gemini_key.txt',
+    'C:\\Users\\aagam\\Documents\\JarvisXDeath\\gemini_key.txt',
+    'C:\\Users\\aagam\\OneDrive\\Documents\\JarvisXDeath\\gemini_key.txt',
+  ],
+};
+
+// Cloud hosting (Render/Oracle/etc.) ke liye env overrides. Local par kuch nahi badalta.
+if (process.env.MC_HOST) CONFIG.host = process.env.MC_HOST.trim();
+if (process.env.MC_PORT) CONFIG.port = Number(process.env.MC_PORT) || CONFIG.port;
+if (process.env.MC_AUTH) CONFIG.auth = process.env.MC_AUTH.trim();
+if (process.env.MC_VERSION) CONFIG.version = process.env.MC_VERSION.trim();
+if (process.env.BOT_NAMES) {
+  const names = process.env.BOT_NAMES.split(',').map((s) => s.trim()).filter(isValidBotName);
+  if (names.length) CONFIG.botNames = names;
+}
+
+// Bot names fixed hain: AyaanXBot1..4. Har 3 ghante inhi 4 ke beech naam rotate hota hai.
+const FIXED_BOT_NAMES = ['AyaanXBot1', 'AyaanXBot2', 'AyaanXBot3', 'AyaanXBot4'];
+
+// Owner ke naam kabhi bot name na banein.
+const RESERVED_NAMES = ['ayaanxdeathh', 'ayaanwarrior0'];
+
+function isValidBotName(name) {
+  return typeof name === 'string' && /^[A-Za-z0-9_]{3,16}$/.test(name);
+}
+
+let bot = null;
+let reconnectTimer = null;
+let actionTimer = null;
+let watchdogTimer = null;
+let rotationTimer = null;
+let lastTick = Date.now();
+let connecting = false;
+let rotating = false;
+let rotationIndex = 0;
+let rotationDueAt = 0;
+let savedRotationDueAt = 0;
+let pathfinderLib = null;
+let pathfinderReady = false;
+let currentTask = null;
+let lastSendAt = 0;
+let sendChain = Promise.resolve();
+let aiBusy = false;
+let GEMINI_KEY = null;
+let geminiCooldownUntil = 0;
+
+let grindMode = null;
+let grindAnchor = null;
+let grindRadius = 24;
+let grindTimer = null;
+let grindBusy = false;
+let grindGen = 0;
+const grindBlacklist = new Map();
+const grindStats = { kills: 0, mined: 0, harvested: 0, dug: 0 };
+let moveTimer = null;
+let cmdFileTimer = null;
+let moveSample = { key: '', at: 0, stuck: 0 };
+const treeBlacklist = new Map();
+
+function isTreeBlacklisted(pos) {
+  const key = `${pos.x},${pos.y},${pos.z}`;
+  const at = treeBlacklist.get(key);
+  if (!at) return false;
+  if (Date.now() - at > 120000) {
+    treeBlacklist.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function blacklistTree(pos) {
+  treeBlacklist.set(`${pos.x},${pos.y},${pos.z}`, Date.now());
+  if (treeBlacklist.size > 100) {
+    const now = Date.now();
+    for (const [k, t] of treeBlacklist) if (now - t > 180000) treeBlacklist.delete(k);
+  }
+}
+
+let woodBusy = false;
+let woodGen = 0;
+let woodReq = null; // { want, recipient, mined, startedAt, done } — progress reply ke liye
+let exploreBusy = false;
+let exploreGen = 0;
+let biomes = {};
+let biomesLoaded = false;
+
+let combatTimer = null;
+let fightToken = 0;
+let lastAttackAt = 0;
+let lastEatAt = 0;
+let lastArmorAt = 0;
+let lastAutoDefendAt = 0;
+let eating = false;
+
+const aiQueue = [];
+const chatHistory = [];
+const lastReplyAt = new Map();
+const seenMessages = new Map();
+const spamTracker = new Map();
+
+function ts() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function log(...args) {
+  const line = `[${ts()}] ${args.join(' ')}`;
+  console.log(line);
+  try {
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 5 * 1024 * 1024) {
+      fs.renameSync(LOG_FILE, path.join(LOG_DIR, `afk-${Date.now()}.log`));
+    }
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch (e) {}
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clip(text, n) {
+  const s = String(text == null ? '' : text);
+  return s.length > n ? s.slice(0, Math.max(0, n - 3)) + '...' : s;
+}
+
+function botName() {
+  return (bot && bot.username) || CONFIG.username;
+}
+
+function loadState() {
+  let s = null;
+  try {
+    if (fs.existsSync(STATE_FILE)) s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch (e) {
+    log('state load error:', e.message);
+  }
+
+  if (s && typeof s === 'object') {
+    if (Number.isFinite(s.rotationDueAt)) savedRotationDueAt = s.rotationDueAt;
+    if (s.grind && ['mobs', 'mine', 'farm'].includes(s.grind.mode)) {
+      grindMode = s.grind.mode;
+      grindRadius = Number(s.grind.radius) || 24;
+      if ([s.grind.x, s.grind.y, s.grind.z].every(Number.isFinite)) {
+        grindAnchor = new Vec3(s.grind.x, s.grind.y, s.grind.z);
+      }
+    }
+  }
+
+  // Names fixed hain (AyaanXBot1..4); saved state me kuch aur ho to override.
+  // Cloud par BOT_NAMES env se alag names diye ja sakte hain.
+  if (!process.env.BOT_NAMES) CONFIG.botNames = FIXED_BOT_NAMES.slice(0, CONFIG.botCount);
+  const namesChanged = !s || !Array.isArray(s.botNames) || s.botNames.join('|') !== CONFIG.botNames.join('|');
+
+  if (s && isValidBotName(s.username) && CONFIG.botNames.includes(s.username)) {
+    CONFIG.username = s.username;
+  } else {
+    CONFIG.username = CONFIG.botNames[0];
+  }
+
+  rotationIndex = Math.max(0, CONFIG.botNames.indexOf(CONFIG.username));
+  if (namesChanged) {
+    log(`bot names fixed: ${CONFIG.botNames.join(', ')}`);
+    saveState();
+  }
+}
+
+function saveState() {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({
+      username: CONFIG.username,
+      botNames: CONFIG.botNames,
+      rotationDueAt: rotationDueAt || savedRotationDueAt || 0,
+      grind: grindMode ? {
+        mode: grindMode,
+        x: grindAnchor ? grindAnchor.x : null,
+        y: grindAnchor ? grindAnchor.y : null,
+        z: grindAnchor ? grindAnchor.z : null,
+        radius: grindRadius,
+      } : null,
+    }, null, 2));
+  } catch (e) {
+    log('state save error:', e.message);
+  }
+}
+
+function loadGeminiKey() {
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (envKey) return envKey;
+  for (const p of CONFIG.geminiKeyPaths) {
+    try {
+      if (!fs.existsSync(p)) continue;
+      const key = fs.readFileSync(p, 'utf8').trim();
+      if (key && key.length > 20) return key;
+    } catch (e) {}
+  }
+  return null;
+}
+
+function clearTimers() {
+  if (actionTimer) { clearInterval(actionTimer); actionTimer = null; }
+  if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+  if (combatTimer) { clearInterval(combatTimer); combatTimer = null; }
+  if (moveTimer) { clearInterval(moveTimer); moveTimer = null; }
+  if (cmdFileTimer) { clearInterval(cmdFileTimer); cmdFileTimer = null; }
+}
+
+function clearRotationTimer() {
+  if (rotationTimer) { clearTimeout(rotationTimer); rotationTimer = null; }
+}
+
+function scheduleReconnect(delay, reason) {
+  if (reconnectTimer) return;
+  log(`Reconnect in ${Math.round(delay / 1000)}s (${reason})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+const recentReplies = [];
+
+// Same reply baar baar na jaye — thoda variety rakho.
+function pickReply(list) {
+  const fresh = list.filter((r) => !recentReplies.includes(r));
+  const pool = fresh.length ? fresh : list;
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  recentReplies.push(chosen);
+  while (recentReplies.length > 10) recentReplies.shift();
+  return chosen;
+}
+
+function makeReply(name, m) {
+  const players = bot && bot.players
+    ? Object.keys(bot.players).filter((n) => n !== bot.username).length
+    : 0;
+
+  if (/^(hi|hello|hey|yo|salam|assalam|namaste|hii|hlo)\b/.test(m)) {
+    return `Hello ${name}! Main ${botName()} hoon, server 24/7 online rakh raha hoon 😄`;
+  }
+  if (/kya haal|kaise ho|how are you|kya chal/.test(m)) {
+    return `Sab badhiya ${name}! Tum batao, server online hai 😎`;
+  }
+  if (/kitne (log|players)|players online|online kitne/.test(m)) {
+    return `Abhi ${players} players online hain.`;
+  }
+  if (/aaja|aa ja|come|idhar aao|yahan aao|paas aao/.test(m)) {
+    return `Aa raha hoon ${name}, thoda ruko!`;
+  }
+  if (/follow|mere piche|mere peeche/.test(m)) {
+    return `Theek hai ${name}, tumhare piche aa raha hoon.`;
+  }
+  if (/\bstop\b|ruko|ruk jao|band karo/.test(m)) {
+    return `Ok ${name}, ruk gaya.`;
+  }
+  if (/jump|kood|uchhal/.test(m)) {
+    return `Jump! ${name} 😄`;
+  }
+  if (/\b(wood|lakdi|lakar|tree|ped|pedh)\b/.test(m)) {
+    return `Theek hai ${name}, tree tod ke wood la raha hoon.`;
+  }
+  if (/\b(pvp|1v1|duel|fight)\b/.test(m)) {
+    return `PvP mode on ${name}! Target bolo: "pvp <player>".`;
+  }
+  if (/\bgrind\b/.test(m)) {
+    return `Theek hai ${name}, grind mode chalu kar raha hoon.`;
+  }
+  if (/\bhome\b|ghar/.test(m)) {
+    return `Homes ke liye /sethome 1, /sethome 2, /sethome 3 aur /home 1, /home 2, /home 3 use karo.`;
+  }
+  if (/\bspawn\b/.test(m)) {
+    return `Spawn par jaane ke liye /spawn use karo.`;
+  }
+  if (/server|online|band|off|24/.test(m)) {
+    return `Server online hai ${name}, main 24/7 dhyan rakhta hoon 😎`;
+  }
+  if (/bye|good night|gn\b/.test(m)) {
+    return pickReply([
+      `Bye ${name}! Server chalu rahega.`,
+      `Chalo milte hain ${name}, main online hi hoon 😎`,
+    ]);
+  }
+  if (/help|madad|commands/.test(m)) {
+    return `Grind: "grind mobs|mine|farm". Wood: "wood la do". PvP: "pvp <naam>". Homes: /sethome 1, /home 1.`;
+  }
+  if (/kya kar raha|what are you doing|busy|kaam kya/.test(m)) {
+    if (grindMode) {
+      return `Abhi ${grindMode} grind chal raha hai ${name} — fights ${grindStats.kills}, mined ${grindStats.mined}, crops ${grindStats.harvested}.`;
+    }
+    return currentTask
+      ? `Abhi ${currentTask.type} kar raha hoon ${name}.`
+      : `Main yahin AFK hoon ${name}, server online hai.`;
+  }
+  if (/noob|faltu|bekar|useless|bakwas|nub|bot hai kya/.test(m)) {
+    return pickReply([
+      `Noob? ${name}, main 24/7 online rehta hoon — tum aate ho tabhi dikhta hoon 😏`,
+      `Bolne me sab pro hote hain ${name}, 1v1 kar le 😎`,
+      `Theek hai ${name}, server online rakhna bhi koi kaam hota hai 😤`,
+    ]);
+  }
+  if (/\bop\b|\bpro\b|mast|badhiya|gg|legend|best|nice/.test(m)) {
+    return pickReply([
+      `Thanks ${name}! Pro kaam pro hi hota hai 😎`,
+      `GG ${name}! Grind chalu hai, tension mat lo.`,
+      `Arre ${name}, tareef mat karo — kaam karne do 😄`,
+    ]);
+  }
+  if (/joke|hasao|funny|majak|mazak/.test(m)) {
+    return pickReply([
+      `Creeper ne player se kaha: "tu phat ja" 😂`,
+      `Mera favourite block? Bedrock — main kabhi hilta nahi 😎`,
+      `Grind itna kiya ${name} ki pickaxe ne resignation de di.`,
+    ]);
+  }
+  if (/bhookh|food|eat|hungry|khana/.test(m)) {
+    return `Mera food ${bot && typeof bot.food === 'number' ? bot.food : '?'}/20 hai ${name}, bhookh lagi to khud kha lunga.`;
+  }
+  if (/health|\bhp\b|damage|mar gaya/.test(m)) {
+    return `Abhi HP ${bot && typeof bot.health === 'number' ? Math.round(bot.health) : '?'}/20 hai ${name}.`;
+  }
+  if (/\?$/.test(m)) {
+    return pickReply([
+      `Hmm ${name}, main AFK bot hoon — par server online hai 😄`,
+      `Achha sawaal ${name}, par pehle batao kya karna hai?`,
+      `Pata hai ${name}, main bas grind aur guard karta hoon 😎`,
+    ]);
+  }
+
+  return pickReply([
+    `Haan ${name}, bolo!`,
+    `Main yahin hoon, server online hai 😎`,
+    `Samajh gaya ${name}!`,
+    `Ok bhai, tension mat lo — server chalu hai.`,
+    `Bolo ${name}, kya karna hai?`,
+    `Sun raha hoon ${name}, batao.`,
+  ]);
+}
+
+function rememberChat(name, message) {
+  chatHistory.push({ name, message, at: Date.now() });
+  while (chatHistory.length > 12) chatHistory.shift();
+}
+
+function isSpam(name, now) {
+  let rec = spamTracker.get(name);
+  if (!rec) {
+    rec = { times: [], mutedUntil: 0 };
+    spamTracker.set(name, rec);
+  }
+  if (rec.mutedUntil > now) return true;
+  rec.times = rec.times.filter((t) => now - t < 8000);
+  rec.times.push(now);
+  if (rec.times.length > 7) {
+    rec.mutedUntil = now + 20000;
+    log(`spam guard: ${name} muted for 20s`);
+    return true;
+  }
+  return false;
+}
+
+function parseStayOrder(lower) {
+  // "stay 1 more hour", "1 ghanta aur ruko", "2 ghante ruko", "stay one hour"
+  if (!/\bstay\b|\bruk|\bwait\b|\bghant/.test(lower)) return null;
+  if (!/\b(hour|hours|hr|hrs|ghant|ghanta|ghante)\b/.test(lower)) return null;
+
+  const wordNums = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+  let hours = null;
+
+  const m = lower.match(/(\d+(?:\.\d+)?)\s*(?:more\s*)?(?:hour|hours|hr|hrs|ghant[ae]?)/);
+  if (m) hours = parseFloat(m[1]);
+
+  if (!hours) {
+    const w = lower.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:more\s+)?(?:hour|hours)/);
+    if (w) hours = wordNums[w[1]];
+  }
+
+  if (!hours && /\bstay\b/.test(lower) && /more|aur/.test(lower)) hours = 1;
+  if (!hours || !Number.isFinite(hours) || hours <= 0) return null;
+  return { hours: Math.min(hours, 24) };
+}
+
+function formatHours(hours) {
+  return hours === 1 ? '1 ghanta' : `${hours} ghante`;
+}
+
+function nextBotName() {
+  rotationIndex = (rotationIndex + 1) % CONFIG.botNames.length;
+  return CONFIG.botNames[rotationIndex];
+}
+
+function nextBotNamePreview() {
+  return CONFIG.botNames[(rotationIndex + 1) % CONFIG.botNames.length];
+}
+
+function scheduleRotation() {
+  clearRotationTimer();
+  if (!CONFIG.rotationIntervalMs || CONFIG.botNames.length < 2) return;
+
+  const now = Date.now();
+  const due = savedRotationDueAt || rotationDueAt;
+  let delay;
+  if (due > now) delay = due - now;
+  else if (due > 0) delay = 10000;
+  else delay = CONFIG.rotationIntervalMs;
+
+  savedRotationDueAt = 0;
+  rotationDueAt = now + delay;
+  rotationTimer = setTimeout(() => rotateBot('timer'), delay);
+  saveState();
+
+  const mins = Math.max(1, Math.round(delay / 60000));
+  log(`rotation scheduled in ${mins} min (next: ${nextBotNamePreview()})`);
+}
+
+function postponeRotation(hours, byName, isWhisper) {
+  const ms = Math.max(0.05, Math.min(24, hours)) * 60 * 60 * 1000;
+  clearRotationTimer();
+  rotationDueAt = Date.now() + ms;
+  savedRotationDueAt = 0;
+  rotationTimer = setTimeout(() => rotateBot('stay-order'), ms);
+  saveState();
+
+  const when = new Date(rotationDueAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+  const msg = `Theek hai ${byName}, ${formatHours(hours)} aur ruk raha hoon. Rotation ${when} baje hoga.`;
+  log(`rotation postponed by ${byName} for ${hours}h (due ${when})`);
+  queueChat(msg, isWhisper ? byName : null);
+}
+
+function rotateBot(reason) {
+  clearRotationTimer();
+
+  if (!bot || !bot.entity) {
+    CONFIG.username = nextBotName();
+    rotationDueAt = 0;
+    savedRotationDueAt = 0;
+    saveState();
+    log(`rotation (${reason}) while offline -> next bot ${CONFIG.username}`);
+    return;
+  }
+
+  const oldName = bot.username;
+  const newName = nextBotName();
+  CONFIG.username = newName;
+  rotationDueAt = 0;
+  savedRotationDueAt = 0;
+  rotating = true;
+  currentTask = null;
+  clearGrindTimer();
+  grindBusy = false;
+  woodGen++;
+  woodBusy = false;
+  saveState();
+
+  try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  log(`rotation (${reason}): ${oldName} -> ${newName}`);
+
+  try {
+    bot.quit('rotation');
+  } catch (e) {
+    log('rotation quit error:', e.message);
+  }
+
+  // Agar 'end' event na aaye to fallback reconnect.
+  setTimeout(() => {
+    if (!bot || !bot.entity) {
+      rotating = false;
+      if (!reconnectTimer) scheduleReconnect(CONFIG.rotationReconnectDelay, 'rotation fallback');
+    }
+  }, 6000);
+}
+
+function sanitizeReply(text) {
+  if (typeof text !== 'string') return null;
+  let s = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/§./g, '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return null;
+  if (s.length > CONFIG.maxReplyLength) s = s.slice(0, CONFIG.maxReplyLength - 3) + '...';
+  return s;
+}
+
+function queueChat(text, whisperTo) {
+  const msg = sanitizeReply(text);
+  if (!msg) return Promise.resolve();
+
+  sendChain = sendChain.then(async () => {
+    const wait = Math.max(0, 900 - (Date.now() - lastSendAt));
+    if (wait) await sleep(wait);
+    if (!bot || !bot.entity) return;
+    try {
+      if (whisperTo) bot.whisper(whisperTo, msg);
+      else bot.chat(msg);
+      lastSendAt = Date.now();
+    } catch (e) {
+      log('send error:', e.message);
+    }
+  }).catch((e) => log('send chain error:', e.message));
+
+  return sendChain;
+}
+
+function parseAIJson(text) {
+  if (typeof text !== 'string') return null;
+  let t = text.trim();
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  const first = t.indexOf('{');
+  const last = t.lastIndexOf('}');
+  if (first >= 0 && last > first) t = t.slice(first, last + 1);
+  try {
+    const obj = JSON.parse(t);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildSystemPrompt() {
+  return `You are ${botName()}, a pro Minecraft SMP player and 24/7 AFK helper on "LoLSmpReunited".
+Owner: AyaanXDeathh (alt AyaanWarrior0). Owner ki baat maan lo, baaki players se chill rehna.
+Personality: confident pro gamer, chill, witty, helpful. Trash talk ka reply light banter me do, kabhi gaali nahi.
+Always reply in short Roman Hinglish (Hindi written in English letters), casual dosti wali tone. Max 150 characters.
+Never use Hindi script, markdown, or code fences. Max 1 emoji.
+Har reply fresh ho — apni pichli line repeat mat karo. Player ke tone me reply karo (joke pe joke, serious pe serious).
+
+You also understand the player's task and choose exactly one action.
+Return ONLY a valid JSON object:
+{"reply":"...","action":"none","args":{}}
+
+Allowed actions:
+- none: just chat, no task
+- come: walk to the player who is talking
+- follow: follow the player who is talking
+- stop: stop moving/following
+- jump: jump once
+- say: say text in chat, args {"text":"..."}
+- goto: walk to coordinates or a player, args {"x":0,"y":64,"z":0} or {"player":"name"}
+- mine: mine the nearest block, args {"block":"oak_log"}
+- collect: pick up nearby dropped items
+- drop: drop one item, args {"item":"..."} (item "wood" => saare logs drop karo)
+- guard: stay and guard the current spot
+- home: use /home, args {"name":"1"} optional
+- spawn: use /spawn
+- sethome: set home, args {"name":"1"} optional
+- eat: eat food if hungry
+- attack: attack the nearest hostile mob
+- pvp: fight a specific player in melee, args {"target":"playerName"}
+- grind: keep grinding continuously, args {"mode":"mobs|mine|farm","x":0,"y":64,"z":0,"radius":24}
+- wood: chop trees and bring logs to the player, args {"count":16,"craft":true}
+- tunnel: mine a straight corridor of given width/height, args {"width":3,"height":3,"count":64}
+- roommine: dig out a room near the bot, args {"size":5,"height":3}
+- deposit: put carried items into the nearest chest
+- status: report health, food and position
+- inventory: list carried items
+- surface: get out of a cave/hole back up to the surface
+- explore: walk around to discover new biomes, args {"minutes":5}
+- biomes: list biomes already discovered with coordinates
+- stay: postpone the 3-hour bot rotation, args {"hours":1}
+
+Rules:
+- If the player is just chatting, use action "none".
+- "aaja", "come", "idhar aao" => come.
+- "mere piche", "follow" => follow.
+- "ruko", "stop", "band" => stop.
+- "kood", "jump" => jump.
+- "ghar", "home" => home.
+- "spawn" => spawn.
+- "grind", "grind karte raho", "farm karo" => grind. Default mode mobs; "grind mine" => mine; "grind farm" => farm.
+- "tree tod", "wood la", "lakdi lao", "chop" => wood. If no axe, craft one; if the player drops an axe, pick it up and use it.
+- "mine 3x3", "tunnel" => tunnel. "boxmine", "mine room 5", "kamra khodo" => roommine. "mine fast" => grind mine.
+- "chest me rakho", "deposit" => deposit. "status" => status. "inventory", "bag" => inventory.
+- "stay 1 more hour", "1 ghanta ruko" => stay with hours.
+- Only choose mine/drop/goto/attack if the player clearly asks.
+- Do not invent coordinates or players.
+- Keep reply under 150 characters. Agar task possible nahi hai (player dikh nahi raha, item nahi hai) to reply me saaf bata do.
+- Kabhi jhooth mat bolo ki kaam ho gaya jab tak action liya na ho.`;
+}
+
+function buildUserPrompt(job) {
+  const pos = bot && bot.entity && bot.entity.position ? bot.entity.position : null;
+  const posStr = pos ? `${pos.x.toFixed(1)}, ${pos.y.toFixed(1)}, ${pos.z.toFixed(1)}` : 'unknown';
+  const health = bot && typeof bot.health === 'number' ? Math.round(bot.health) : '?';
+  const food = bot && typeof bot.food === 'number' ? bot.food : '?';
+  const held = bot && bot.heldItem ? bot.heldItem.name : 'empty hand';
+  const dim = bot && bot.game && bot.game.dimension ? bot.game.dimension : '?';
+  const players = bot && bot.players
+    ? Object.keys(bot.players).filter((n) => n !== bot.username).slice(0, 12)
+    : [];
+  const inventory = bot && bot.inventory
+    ? (bot.inventory.items().slice(0, 12).map((i) => `${i.name}x${i.count}`).join(', ') || 'empty')
+    : 'unknown';
+  const hazards = bot && bot.entity && bot.entities
+    ? Object.values(bot.entities).filter((e) =>
+        e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position &&
+        e.position.distanceTo(bot.entity.position) <= 16)
+      .length
+    : 0;
+  const grindStr = grindMode
+    ? `${grindMode} (fights ${grindStats.kills}, mined ${grindStats.mined}, crops ${grindStats.harvested})`
+    : 'off';
+  const recent = chatHistory.slice(-10)
+    .map((c) => `${c.name}: ${clip(c.message, 120)}`)
+    .join('\n') || '(none)';
+  const task = currentTask
+    ? `${currentTask.type}${currentTask.target ? ' -> ' + currentTask.target : ''}`
+    : 'idle';
+
+  return [
+    `Bot: ${botName()} at ${posStr} (${dim})`,
+    `Health: ${health}/20, Food: ${food}/20, Holding: ${held}`,
+    `Players online: ${players.length ? players.join(', ') : 'none'}`,
+    `Hostile mobs within 16 blocks: ${hazards}`,
+    `Current task: ${task}`,
+    `Grind: ${grindStr}`,
+    `Inventory: ${inventory}`,
+    `Recent chat:`,
+    recent,
+    '',
+    `Player ${job.name} says: ${job.raw}`,
+    'Return JSON only.',
+  ].join('\n');
+}
+
+async function geminiCall(model, bodyObj) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CONFIG.aiTimeoutMs);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_KEY)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+      signal: controller.signal,
+    });
+    const raw = await res.text();
+    if (!res.ok) return { kind: 'http', status: res.status, raw };
+    try {
+      return { kind: 'ok', data: JSON.parse(raw) };
+    } catch (e) {
+      return { kind: 'bad' };
+    }
+  } catch (e) {
+    const isTimeout = e && e.name === 'AbortError';
+    return { kind: isTimeout ? 'timeout' : 'error', message: (e && e.message) || String(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function askGemini(job) {
+  if (!GEMINI_KEY) return null;
+  if (Date.now() < geminiCooldownUntil) return null;
+
+  const systemPrompt = buildSystemPrompt();
+  const userPrompt = buildUserPrompt(job);
+  const makeBody = (thinking) => ({
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    generationConfig: thinking
+      ? { temperature: 0.9, maxOutputTokens: 512, thinkingConfig: { thinkingBudget: 0 } }
+      : { temperature: 0.9, maxOutputTokens: 512 },
+  });
+
+  let quotaHit = false;
+  for (const model of CONFIG.geminiModels) {
+    // Kuch flash models thinkingConfig accept nahi karte (400) — bina uske dobara try karo.
+    for (const thinking of [true, false]) {
+      const r = await geminiCall(model, makeBody(thinking));
+
+      if (r.kind === 'http') {
+        log(`gemini ${model}${thinking ? '' : ' (plain)'} http ${r.status}: ${clip(r.raw, 160)}`);
+        if (r.status === 429) { quotaHit = true; break; }
+        if (r.status === 400 && thinking) continue; // same model, thinking hata ke retry
+        if (r.status === 404 || r.status === 400 || r.status === 503) break;
+        return null;
+      }
+      if (r.kind === 'timeout') { log(`gemini ${model} timeout, next model`); break; }
+      if (r.kind === 'error') { log(`gemini ${model} error:`, r.message); return null; }
+      if (r.kind !== 'ok') break;
+
+      const out = (r.data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+      if (!out.trim()) {
+        log(`gemini ${model} empty reply (${r.data.candidates?.[0]?.finishReason || 'no reason'}), next model`);
+        break;
+      }
+      const parsed = parseAIJson(out);
+      if (parsed) return parsed;
+      log(`gemini ${model} parse failed:`, clip(out, 160));
+      break;
+    }
+  }
+
+  if (quotaHit) {
+    geminiCooldownUntil = Date.now() + 60000;
+    log('gemini quota hit, 60s fallback mode');
+  }
+  return null;
+}
+
+const ACTIONS = new Set([
+  'none', 'come', 'follow', 'stop', 'jump', 'say', 'goto', 'mine',
+  'collect', 'drop', 'guard', 'home', 'spawn', 'sethome', 'eat', 'attack', 'pvp', 'stay', 'grind', 'wood',
+  'tunnel', 'roommine', 'deposit', 'status', 'inventory', 'surface', 'debug', 'explore', 'biomes',
+]);
+
+function normalizeAction(action) {
+  if (!action || typeof action !== 'string') return 'none';
+  const s = action.trim().toLowerCase().replace(/[^a-z_]/g, '');
+  return ACTIONS.has(s) ? s : 'none';
+}
+
+function parseTask(lower) {
+  // minebot style: "mine 3x3" seedha tunnel, "boxmine"/"mine room 7" kamra, "mine fast" ore strip mining.
+  const tunnel = lower.match(/\bmine\s+(\d+)\s*x\s*(\d+)\b/);
+  if (tunnel) {
+    return {
+      action: 'tunnel',
+      args: { width: Math.max(1, Math.min(5, +tunnel[1])), height: Math.max(2, Math.min(4, +tunnel[2])) },
+    };
+  }
+  if (/\b(box ?mine|room ?mine|mine room|kamra)\b/.test(lower)) {
+    const size = lower.match(/(?:box ?mine|room ?mine|mine room|kamra)\s*(\d+)/);
+    return { action: 'roommine', args: { size: size ? +size[1] : 5 } };
+  }
+  if (/\b(mine (fast|ore|ores)|strip ?mine|khodo fast)\b/.test(lower)) {
+    return { action: 'grind', args: { mode: 'mine', radius: 32 } };
+  }
+  if (/^\s*chop\b/.test(lower)) {
+    return { action: 'wood', args: { count: 16, craft: true } };
+  }
+  if (/\b(deposit|chest me|chest mein|sandook me)\b/.test(lower)) {
+    return { action: 'deposit', args: {} };
+  }
+  if (/\b(status|stats|report|kaisa hai|kya haal)\b/.test(lower)) {
+    return { action: 'status', args: {} };
+  }
+  if (/\b(inventory|bag|samman)\b|\binv\b/.test(lower)) {
+    return { action: 'inventory', args: {} };
+  }
+  if (/\b(surface|upar aao|upar aa|bahar aao|bahar nikal|nikal aa|cave se)\b/.test(lower)) {
+    return { action: 'surface', args: {} };
+  }
+  if (/\b(debug|dump|diagnose)\b/.test(lower)) {
+    return { action: 'debug', args: {} };
+  }
+  if (/\b(explore|discover|ghoom|ghum|biome (?:dhoond|dhund|explore)|naye biome)\b/.test(lower)) {
+    const m = lower.match(/(\d+)\s*(?:min|minute|mins)/);
+    return { action: 'explore', args: m ? { minutes: +m[1] } : {} };
+  }
+  if (/\bbiomes?\b/.test(lower)) {
+    return { action: 'biomes', args: {} };
+  }
+
+  // "sab wood drop karo" — jo wood paas hai wo saara gira do.
+  if (/\b(wood|lakdi|lakar|logs?|planks?)\b/.test(lower) && /\b(drop|gira|giro|girao|fenk|fenko|de de|dedo)\b/.test(lower)) {
+    return { action: 'drop', args: { item: 'wood' } };
+  }
+
+  const woodWords = /\b(wood|lakdi|lakar|laker|tree|ped|pedh)\b/.test(lower);
+  const woodVerbs = /\b(la|lao|leke|le|tod|tor|tord|torde|kaat|kat|kaato|katao|kato|chop|cut|bring|kar|karo|karde|jama|collect|chahiye)\b/.test(lower);
+  if (woodWords && woodVerbs) {
+    const args = { count: 16, craft: true };
+    const stack = lower.match(/(\d+)\s*stack/);
+    if (stack) args.count = Math.min(64, Math.max(1, +stack[1]) * 64);
+    else {
+      const n = lower.match(/(\d+)\s*(?:wood|logs?|lakdi|lakar)/);
+      if (n) args.count = Math.min(64, Math.max(1, +n[1]));
+    }
+    const toMatch = lower.match(/\b([a-z0-9_]{3,16})\s+ko\b/);
+    if (toMatch && bot && bot.players) {
+      const found = Object.keys(bot.players).find((n) => n.toLowerCase() === toMatch[1]);
+      if (found) args.to = found;
+    }
+    return { action: 'wood', args };
+  }
+  if (/\bgrind\b/.test(lower)) {
+    let mode = 'mobs';
+    if (/\bmine|mining|ore|khodo|khan\b/.test(lower)) mode = 'mine';
+    else if (/\bfarm|crop|kheti|khet\b/.test(lower)) mode = 'farm';
+    const c = lower.match(/(?:at|par|pe)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)/);
+    const args = { mode };
+    if (c) { args.x = +c[1]; args.y = +c[2]; args.z = +c[3]; }
+    return { action: 'grind', args };
+  }
+  if (/^\s*farm\b/.test(lower)) {
+    return { action: 'grind', args: { mode: 'farm' } };
+  }
+  if (/\b(stop|ruko|ruk jao|band karo|chup|stay here)\b/.test(lower)) {
+    return { action: 'stop', args: {} };
+  }
+  if (/\b(follow|mere piche|mere peeche|piche aao|peeche aao)\b/.test(lower)) {
+    return { action: 'follow', args: {} };
+  }
+  if (/\b(come|aaja|aa ja|idhar aao|yahan aao|paas aao)\b/.test(lower)) {
+    return { action: 'come', args: {} };
+  }
+  if (/\b(jump|kood|uchhal)\b/.test(lower)) {
+    return { action: 'jump', args: {} };
+  }
+
+  const goto = lower.match(/\b(?:goto|go to|jao|chal)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/);
+  if (goto) return { action: 'goto', args: { x: +goto[1], y: +goto[2], z: +goto[3] } };
+
+  // Grass / ghaas todne ka order.
+  if (/\b(grass|ghaas|ghas)\b/.test(lower) && /\b(tod|todo|kaat|kat|chop|cut|clear|saaf|nikal|collect|utha|la)\b/.test(lower)) {
+    return { action: 'mine', args: { block: 'grass' } };
+  }
+  const mine = lower.match(/\b(?:mine|khodo|todo)\s+([a-z_]+)/);
+  if (mine) return { action: 'mine', args: { block: mine[1] } };
+
+  const drop = lower.match(/\b(?:drop|girao|fenk)\s+([a-z_ ]+)/);
+  if (drop) return { action: 'drop', args: { item: drop[1].trim() } };
+
+  if (/\b(collect|items utha|utha lo|pickup)\b/.test(lower)) {
+    return { action: 'collect', args: {} };
+  }
+  if (/\b(guard|pahra|pahara)\b/.test(lower)) {
+    return { action: 'guard', args: {} };
+  }
+  if (/\bspawn\b/.test(lower)) {
+    return { action: 'spawn', args: {} };
+  }
+  if (/\b(sethome|home set)\b/.test(lower)) {
+    const m = lower.match(/\b(?:sethome|home set)\s*(\d+)?/);
+    return { action: 'sethome', args: m && m[1] ? { name: m[1] } : {} };
+  }
+  if (/\b(home|ghar)\b/.test(lower)) {
+    const m = lower.match(/\b(?:home|ghar)\s*(\d+)?/);
+    return { action: 'home', args: m && m[1] ? { name: m[1] } : {} };
+  }
+  if (/\b(eat|khana|khao)\b/.test(lower)) {
+    return { action: 'eat', args: {} };
+  }
+  const pvp = lower.match(/\b(?:pvp|1v1|duel|fight)\s+(?:with\s+|se\s+)?([a-z0-9_]{2,16})\b/);
+  if (pvp) return { action: 'pvp', args: { target: pvp[1] } };
+  if (/\b(attack|maar|kill)\b/.test(lower)) {
+    return { action: 'attack', args: {} };
+  }
+  return null;
+}
+
+function getPlayerEntity(name) {
+  if (!bot) return null;
+  const p = bot.players && bot.players[name];
+  if (p && p.entity) return p.entity;
+  if (bot.entities) {
+    for (const e of Object.values(bot.entities)) {
+      if (e && e.type === 'player' && e.username === name) return e;
+    }
+  }
+  return null;
+}
+
+function ensurePathfinder() {
+  if (!pathfinderReady || !bot || !bot.pathfinder) {
+    log('pathfinder not ready');
+    return false;
+  }
+  return true;
+}
+
+function doCome(name) {
+  if (!ensurePathfinder()) return;
+  const target = getPlayerEntity(name);
+  if (!target) { log(`come: player ${name} not visible`); return; }
+  const { goals } = pathfinderLib;
+  const p = target.position;
+  bot.pathfinder.setGoal(new goals.GoalNear(p.x, p.y, p.z, 2));
+  currentTask = { type: 'come', target: name, startedAt: Date.now() };
+  log(`task come -> ${name} at ${p.toString()}`);
+}
+
+function doFollow(name) {
+  if (!ensurePathfinder()) return;
+  const target = getPlayerEntity(name);
+  if (!target) { log(`follow: player ${name} not visible`); return; }
+  const { goals } = pathfinderLib;
+  bot.pathfinder.setGoal(new goals.GoalFollow(target, 2), true);
+  currentTask = { type: 'follow', target: name, startedAt: Date.now() };
+  log(`task follow -> ${name}`);
+}
+
+function doStop(stopGrindToo) {
+  // Owner ka grind/wood chal raha ho to doosre players ka stop ignore karo.
+  if (!stopGrindToo && (grindMode || woodBusy)) {
+    log('non-owner stop ignored while grind/wood active');
+    queueChat('Abhi owner ka kaam chal raha hai, main nahi ruk sakta. Thodi der baad try karo.');
+    return;
+  }
+  fightToken++;
+  try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  try { bot.clearControlStates(); } catch (e) {}
+  currentTask = null;
+  if (stopGrindToo) {
+    if (grindMode) stopGrind();
+    if (woodBusy) stopWood();
+    stopAreaMine();
+  }
+  log('task stop');
+}
+
+function doJump() {
+  try {
+    bot.setControlState('jump', true);
+    setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 300);
+    log('task jump');
+  } catch (e) {}
+}
+
+function doSay(text) {
+  let msg = sanitizeReply(text);
+  if (!msg) return;
+  // Command injection se bacho: say action sirf normal chat bole.
+  if (/^[/!.]/.test(msg)) msg = msg.replace(/^[/!.]+/, '').trim();
+  if (!msg) return;
+  queueChat(msg, null);
+  log('task say:', msg);
+}
+
+function doGoto(args, job) {
+  if (!ensurePathfinder()) return;
+  const { goals } = pathfinderLib;
+
+  if (args.player) {
+    const target = getPlayerEntity(String(args.player));
+    if (!target) { log(`goto: player ${args.player} not visible`); return; }
+    const p = target.position;
+    bot.pathfinder.setGoal(new goals.GoalNear(p.x, p.y, p.z, 2));
+    currentTask = { type: 'goto', target: String(args.player), startedAt: Date.now() };
+    log(`task goto player ${args.player}`);
+    return;
+  }
+
+  const x = Number(args.x);
+  const y = Number(args.y);
+  const z = Number(args.z);
+  if (![x, y, z].every(Number.isFinite)) { log('goto: invalid coords'); return; }
+
+  const p = bot.entity.position;
+  const dist = Math.hypot(x - p.x, y - p.y, z - p.z);
+  if (dist > 256) { log(`goto: too far (${Math.round(dist)} blocks)`); return; }
+
+  bot.pathfinder.setGoal(new goals.GoalNear(x, y, z, 1));
+  currentTask = { type: 'goto', target: `${x},${y},${z}`, startedAt: Date.now() };
+  log(`task goto ${x},${y},${z}`);
+}
+
+// Mine command ke liye naam aliases (1.20+ me 'grass' ab 'short_grass' hai).
+const MINE_ALIASES = {
+  grass: ['short_grass', 'tall_grass', 'grass', 'fern', 'large_fern'],
+  ghaas: ['short_grass', 'tall_grass', 'grass', 'fern', 'large_fern'],
+  ghas: ['short_grass', 'tall_grass', 'grass', 'fern', 'large_fern'],
+  wood: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log'],
+  log: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log'],
+  stone: ['stone', 'cobblestone', 'deepslate'],
+};
+
+function isPlantBlock(name) {
+  return /grass|fern|flower|sapling|leaves|vine|kelp|seagrass|bush|crop|wheat|carrots|potatoes|beetroots|sugar_cane|bamboo|melon|pumpkin/.test(name);
+}
+
+function resolveBlockNames(raw) {
+  return MINE_ALIASES[raw] || [raw];
+}
+
+function doMine(blockName) {
+  if (!ensurePathfinder()) return;
+  const raw = String(blockName || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
+
+  void (async () => {
+    try {
+      const mcData = require('minecraft-data')(bot.version);
+      let names = resolveBlockNames(raw).filter((n) => mcData.blocksByName[n]);
+
+      // Naam na diya ho to paas ka ore dhoondo.
+      if (!names.length) names = [...ORE_NAMES].filter((n) => mcData.blocksByName[n]);
+      if (!names.length) { log(`mine: unknown block ${raw}`); return; }
+
+      const ids = new Set(names.map((n) => mcData.blocksByName[n].id));
+      const positions = bot.findBlocks({
+        matching: (b) => b && ids.has(b.type),
+        maxDistance: 32,
+        count: 24,
+      }).sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+
+      if (!positions.length) {
+        log(`mine: no ${names[0]} within 32 blocks`);
+        queueChat(`Paas me ${raw || 'ore'} nahi mila, thoda aage ja ke dekhta hoon.`);
+        return;
+      }
+
+      // Grass/plant ho ya ore/stone — dono me kaafi blocks kaato, ek block se koi kaam nahi hota.
+      const plant = positions.map((p) => bot.blockAt(p)).find((b) => b && isPlantBlock(b.name));
+      const maxBlocks = 8;
+      let mined = 0;
+
+      currentTask = { type: 'mine', target: names[0], startedAt: Date.now() };
+
+      for (const pos of positions.slice(0, maxBlocks)) {
+        if (!bot || !bot.entity) break;
+        const cur = bot.blockAt(pos);
+        if (!cur || !ids.has(cur.type)) continue;
+
+        if (pos.distanceTo(bot.entity.position) > 3) {
+          try {
+            await gotoGoal(new pathfinderLib.goals.GoalNear(pos.x, pos.y, pos.z, 1), 8000);
+          } catch (e) {
+            log('mine goto error:', e.message);
+            blacklistGrindPos(pos);
+            continue;
+          }
+        }
+
+        // Tall grass/fern ke dono halves kaato.
+        for (const off of [0, 1]) {
+          const b = bot.blockAt(pos.offset(0, off, 0));
+          if (!b || !ids.has(b.type)) continue;
+          try {
+            if (!isPlantBlock(b.name)) await equipBestTool('pickaxe');
+            await bot.dig(b);
+            mined++;
+            await sleep(70);
+          } catch (e) {
+            log('mine dig error:', e.message);
+          }
+        }
+
+        // Drops turant utha lo.
+        await collectNearbyItems(6);
+      }
+
+      log(`mine done: ${mined} ${names[0]}(s), inventory stacks ${bot.inventory.items().length}`);
+      if (plant && mined > 0) queueChat(`Grass kaat liya aur drops utha liye (${mined} blocks).`);
+    } catch (e) {
+      log('mine error:', e.message);
+    } finally {
+      if (currentTask && currentTask.type === 'mine') currentTask = null;
+    }
+  })();
+}
+
+function doCollect() {
+  if (!ensurePathfinder()) return;
+
+  void (async () => {
+    try {
+      currentTask = { type: 'collect', startedAt: Date.now() };
+      const { goals } = pathfinderLib;
+      for (let i = 0; i < 8; i++) {
+        const item = Object.values(bot.entities)
+          .filter((e) => e && e !== bot.entity && e.position)
+          .filter((e) => e.name === 'item' || e.displayName === 'Item' || e.entityType === 'item')
+          .filter((e) => e.position.distanceTo(bot.entity.position) < 24)
+          .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
+        if (!item) break;
+        await bot.pathfinder.goto(new goals.GoalNear(item.position.x, item.position.y, item.position.z, 0.5));
+      }
+      log('collect done');
+    } catch (e) {
+      log('collect error:', e.message);
+    } finally {
+      if (currentTask && currentTask.type === 'collect') currentTask = null;
+    }
+  })();
+}
+
+function doDrop(itemName) {
+  void (async () => {
+    try {
+      const q = String(itemName || '').toLowerCase().trim();
+      if (!q) { log('drop: no item name'); return; }
+
+      // "sab wood drop" — saare logs ek saath gira do.
+      if (/wood|log|lakdi|lakar|laker|plank/.test(q) && countLogs() > 0) {
+        const given = await dropWood();
+        log(`dropped all wood: ${given} logs`);
+        queueChat(`Saara wood drop kar diya (${given} logs).`);
+        return;
+      }
+
+      const item = bot.inventory.items().find((i) =>
+        i.name.toLowerCase().includes(q) || (i.displayName || '').toLowerCase().includes(q)
+      );
+      if (!item) { log(`drop: no item matching ${q}`); return; }
+      await bot.toss(item.type, null, 1);
+      log(`dropped ${item.name}`);
+    } catch (e) {
+      log('drop error:', e.message);
+    }
+  })();
+}
+
+function doGuard() {
+  try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  currentTask = { type: 'guard', startedAt: Date.now() };
+  log('task guard');
+}
+
+function botHomeArg(arg) {
+  const s = arg != null ? String(arg).trim() : '';
+  if (!s) return '';
+  // EssentialsX numeric home names reject karta hai; bot ke liye h1/h2/h3 use karo.
+  if (/^\d+$/.test(s)) return 'h' + s;
+  return s.replace(/[^a-zA-Z0-9_]/g, '');
+}
+
+function doCommand(cmd, arg) {
+  const name = arg != null ? String(arg).replace(/[^a-zA-Z0-9_]/g, '') : '';
+  const full = '/' + cmd + (name ? ' ' + name : '');
+  try {
+    bot.chat(full);
+    log('command:', full);
+  } catch (e) {
+    log('command error:', e.message);
+  }
+}
+
+function doEat() {
+  void tryEat();
+}
+
+function doAttack() {
+  if (!ensurePathfinder()) return;
+  const ent = bot.nearestEntity((e) =>
+    e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
+    e.position.distanceTo(bot.entity.position) < 16
+  );
+  if (!ent) { log('attack: no hostile mob nearby'); return; }
+
+  const id = ent.id;
+  currentTask = { type: 'attack', target: ent.name, startedAt: Date.now() };
+  log(`attack: fighting ${ent.name}`);
+  void (async () => {
+    try {
+      await proFight(() => bot.entities[id], { maxMs: 30000, retreatHealth: 8 });
+      await collectNearbyItems(8);
+      log(`attack done: ${ent.name}`);
+    } catch (e) {
+      log('attack error:', e.message);
+    } finally {
+      if (currentTask && currentTask.type === 'attack') currentTask = null;
+    }
+  })();
+}
+
+const HOSTILE_MOBS = new Set([
+  'zombie', 'skeleton', 'creeper', 'spider', 'enderman', 'witch', 'slime',
+  'pillager', 'vindicator', 'ravager', 'phantom', 'drowned', 'husk', 'stray',
+  'cave_spider', 'blaze', 'ghast', 'magma_cube', 'silverfish', 'vex', 'evoker',
+  'illusioner', 'zoglin', 'hoglin', 'piglin_brute', 'warden', 'breeze', 'bogged',
+]);
+
+const ORE_NAMES = new Set([
+  'coal_ore', 'deepslate_coal_ore',
+  'iron_ore', 'deepslate_iron_ore',
+  'copper_ore', 'deepslate_copper_ore',
+  'gold_ore', 'deepslate_gold_ore',
+  'redstone_ore', 'deepslate_redstone_ore',
+  'lapis_ore', 'deepslate_lapis_ore',
+  'diamond_ore', 'deepslate_diamond_ore',
+  'emerald_ore', 'deepslate_emerald_ore',
+  'nether_quartz_ore', 'nether_gold_ore', 'ancient_debris',
+]);
+
+const CROPS = { wheat: 7, carrots: 7, potatoes: 7, beetroots: 3, nether_wart: 3 };
+const SEED_FOR = {
+  wheat: 'wheat_seeds',
+  carrots: 'carrot',
+  potatoes: 'potato',
+  beetroots: 'beetroot_seeds',
+  nether_wart: 'nether_wart',
+};
+
+function clearGrindTimer() {
+  if (grindTimer) {
+    clearTimeout(grindTimer);
+    grindTimer = null;
+  }
+}
+
+function isGrindBlacklisted(pos) {
+  const key = `${pos.x},${pos.y},${pos.z}`;
+  const at = grindBlacklist.get(key);
+  if (!at) return false;
+  if (Date.now() - at > 60000) {
+    grindBlacklist.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function blacklistGrindPos(pos) {
+  grindBlacklist.set(`${pos.x},${pos.y},${pos.z}`, Date.now());
+  if (grindBlacklist.size > 200) {
+    const now = Date.now();
+    for (const [k, t] of grindBlacklist) if (now - t > 120000) grindBlacklist.delete(k);
+  }
+}
+
+async function unstick() {
+  if (!bot || !bot.entity) return;
+  log('unstick: trying to free bot at', bot.entity.position.toString());
+  const start = bot.entity.position.clone();
+  const combos = [
+    ['forward'], ['left'], ['back'], ['right'],
+    ['forward', 'left'], ['forward', 'right'], ['back', 'left'], ['back', 'right'],
+  ];
+  for (let i = 0; i < 8; i++) {
+    if (!bot || !bot.entity) return;
+    if (bot.entity.position.distanceTo(start) > 2.5) {
+      log('unstick: moved free');
+      return;
+    }
+    const combo = combos[i % combos.length];
+    try {
+      await bot.look(Math.random() * Math.PI * 2, 0, true);
+      bot.setControlState('jump', true);
+      for (const d of combo) bot.setControlState(d, true);
+      bot.setControlState('sprint', true);
+    } catch (e) {}
+    await sleep(250);
+    try {
+      bot.setControlState('jump', false);
+      for (const d of combo) bot.setControlState(d, false);
+      bot.setControlState('sprint', false);
+    } catch (e) {}
+    // Har 3 attempt par sar/chest ka block todo (hole ya tunnel me phansa ho to).
+    if (i % 3 === 2) {
+      try {
+        const p = bot.entity.position.floored();
+        for (const dy of [1, 2]) {
+          const b = bot.blockAt(p.offset(0, dy, 0));
+          if (b && b.boundingBox === 'block' && b.diggable) await bot.dig(b);
+        }
+      } catch (e) {}
+    }
+  }
+  try { bot.clearControlStates(); } catch (e) {}
+  log('unstick: done');
+}
+
+async function gotoGoal(goal, timeoutMs = 10000) {
+  if (!bot || !bot.pathfinder) throw new Error('pathfinder missing');
+  const run = async () => {
+    const p = bot.pathfinder.goto(goal);
+    p.catch(() => {});
+    let timer = null;
+    try {
+      await Promise.race([
+        p,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('goto timeout')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  try {
+    await run();
+    return true;
+  } catch (e) {
+    if (!/timeout|no path/i.test(String(e && e.message))) throw e;
+    log(`goto failed (${e.message}), repath try 2`);
+    try { bot.pathfinder.setGoal(null); } catch (err) {}
+    // Pehle sirf thoda aage-peeche hilo — khodna nahi, warna surface par hole me gir jata hai.
+    if (bot && bot.entity) {
+      const pos = bot.entity.position;
+      await walkToward(new Vec3(pos.x + (Math.random() - 0.5) * 2, pos.y, pos.z + (Math.random() - 0.5) * 2), 500);
+    }
+    try {
+      await run();
+      return true;
+    } catch (e2) {
+      log(`goto give up (${e2 && e2.message ? e2.message : e2})`);
+      try { bot.pathfinder.setGoal(null); } catch (err) {}
+      return false;
+    }
+  }
+}
+
+async function collectNearbyItems(maxDist = 8) {
+  if (!bot || !bot.entity || !pathfinderReady) return;
+  const { goals } = pathfinderLib;
+  for (let i = 0; i < 4; i++) {
+    const item = Object.values(bot.entities)
+      .filter((e) => e && e !== bot.entity && e.position)
+      .filter((e) => e.name === 'item' || e.displayName === 'Item' || e.entityType === 'item')
+      .filter((e) => e.position.distanceTo(bot.entity.position) <= maxDist)
+      .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
+    if (!item) break;
+    try {
+      // Paas ka item seedha chal ke uthao, door wala path se.
+      if (item.position.distanceTo(bot.entity.position) < 3) {
+        await walkToward(item.position, 900);
+      } else {
+        await gotoGoal(new goals.GoalNear(item.position.x, item.position.y, item.position.z, 0.5), 6000);
+      }
+    } catch (e) {
+      break;
+    }
+  }
+}
+
+async function tryEat() {
+  if (!bot || !bot.entity || eating) return false;
+  const hungry = typeof bot.food === 'number' && bot.food < 20;
+  const hurt = typeof bot.health === 'number' && bot.health <= 14;
+  if (!hungry && !hurt) return false;
+  const normalFoods = [
+    'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'cooked_rabbit',
+    'cooked_salmon', 'cooked_cod', 'bread', 'baked_potato', 'apple', 'carrot',
+    'melon_slice', 'sweet_berries', 'glow_berries',
+  ];
+  const items = bot.inventory.items();
+  const item = (hurt ? items.find((i) => i.name === 'enchanted_golden_apple' || i.name === 'golden_apple') : null)
+    || items.find((i) => normalFoods.includes(i.name));
+  if (!item) return false;
+  const prev = bot.heldItem ? { type: bot.heldItem.type } : null;
+  eating = true;
+  try {
+    await bot.equip(item, 'hand');
+    await bot.consume();
+    log(`ate ${item.name}`);
+    lastEatAt = Date.now();
+    // Khane ke baad pehle wala item (axe/sword) wapas haath me lo.
+    if (prev && (!bot.heldItem || bot.heldItem.type !== prev.type)) {
+      const again = bot.inventory.items().find((i) => i.type === prev.type);
+      if (again) { try { await bot.equip(again, 'hand'); } catch (e) {} }
+    }
+    return true;
+  } catch (e) {
+    log('eat error:', e.message);
+    return false;
+  } finally {
+    eating = false;
+  }
+}
+
+const GEAR_RANK = [
+  ['netherite', 6], ['diamond', 5], ['iron', 4], ['chainmail', 3], ['golden', 2], ['leather', 1],
+];
+
+function gearRank(name) {
+  for (const [mat, score] of GEAR_RANK) if (name.startsWith(mat + '_')) return score;
+  return 0;
+}
+
+async function equipBestArmor() {
+  if (!bot || !bot.entity) return;
+  const slots = [
+    ['helmet', 'head'],
+    ['chestplate', 'torso'],
+    ['leggings', 'legs'],
+    ['boots', 'feet'],
+  ];
+  for (const [suffix, slot] of slots) {
+    const options = bot.inventory.items()
+      .filter((i) => i.name.endsWith('_' + suffix))
+      .sort((a, b) => gearRank(b.name) - gearRank(a.name));
+    if (!options.length) continue;
+    try { await bot.equip(options[0], slot); } catch (e) {}
+  }
+}
+
+function bestWeapon() {
+  if (!bot) return null;
+  const items = bot.inventory.items();
+  const swords = items.filter((i) => /_sword$/.test(i.name))
+    .sort((a, b) => gearRank(b.name) - gearRank(a.name));
+  if (swords.length) return swords[0];
+  const axes = items.filter((i) => /_axe$/.test(i.name))
+    .sort((a, b) => gearRank(b.name) - gearRank(a.name));
+  return axes[0] || null;
+}
+
+async function equipBestWeapon() {
+  const weapon = bestWeapon();
+  if (!weapon) return null;
+  try { await bot.equip(weapon, 'hand'); return weapon; } catch (e) { return null; }
+}
+
+async function equipBestTool(kind) {
+  if (!bot) return null;
+  const tools = bot.inventory.items().filter((i) => i.name.endsWith('_' + kind))
+    .sort((a, b) => gearRank(b.name) - gearRank(a.name));
+  if (!tools.length) return null;
+  try { await bot.equip(tools[0], 'hand'); return tools[0]; } catch (e) { return null; }
+}
+
+function attackCooldownMs() {
+  const name = bot && bot.heldItem ? bot.heldItem.name : '';
+  if (/_sword$/.test(name)) return 640;
+  if (/_axe$/.test(name)) return 1000;
+  if (name === 'trident') return 1100;
+  return 280;
+}
+
+function clearMoveControls() {
+  for (const s of ['forward', 'back', 'left', 'right', 'sprint', 'jump', 'sneak']) {
+    try { bot.setControlState(s, false); } catch (e) {}
+  }
+}
+
+// Pro melee: chase, strafe, crit-jump, attack cooldown, low-health eat/retreat.
+async function proFight(getTarget, opts = {}) {
+  if (!bot || !bot.entity) return false;
+  if (!ensurePathfinder()) return false;
+  const maxMs = Number(opts.maxMs) || 20000;
+  const retreatHealth = Number(opts.retreatHealth) || 7;
+  const anchor = opts.anchor || null;
+  const started = Date.now();
+  const token = ++fightToken;
+  let strafe = Math.random() < 0.5 ? 'left' : 'right';
+  let lastStrafeAt = 0;
+  let attacked = 0;
+
+  try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  await equipBestWeapon();
+
+  try {
+    while (Date.now() - started < maxMs && token === fightToken) {
+      if (!bot || !bot.entity) break;
+      const target = getTarget();
+      if (!target || !target.isValid || !target.position) break;
+      if (typeof target.health === 'number' && target.health <= 0) break;
+
+      const dist = target.position.distanceTo(bot.entity.position);
+      if (dist > 32) break;
+
+      if (typeof bot.health === 'number' && bot.health <= retreatHealth) {
+        const ate = await tryEat();
+        if (!ate) {
+          try { bot.pathfinder.setGoal(null); } catch (e) {}
+          if (anchor) {
+            try { await gotoGoal(new pathfinderLib.goals.GoalNear(anchor.x, anchor.y, anchor.z, 2), 5000); } catch (e) {}
+          } else {
+            try { bot.setControlState('back', true); } catch (e) {}
+            await sleep(500);
+            try { bot.setControlState('back', false); } catch (e) {}
+          }
+        }
+        continue;
+      }
+
+      try {
+        await bot.lookAt(target.position.offset(0, (target.height || 1.8) * 0.85, 0), true);
+      } catch (e) {}
+
+      if (dist > 2.9) {
+        try {
+          bot.setControlState('forward', true);
+          bot.setControlState('sprint', true);
+        } catch (e) {}
+        if (bot.entity.onGround && Math.random() < 0.08) {
+          try { bot.setControlState('jump', true); } catch (e) {}
+          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 120);
+        }
+      } else {
+        try {
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+        } catch (e) {}
+
+        if (Date.now() - lastStrafeAt > 420) {
+          try { bot.setControlState(strafe, false); } catch (e) {}
+          strafe = strafe === 'left' ? 'right' : 'left';
+          try { bot.setControlState(strafe, true); } catch (e) {}
+          lastStrafeAt = Date.now();
+        }
+
+        // Critical hit: jump ke fall me attack.
+        if (bot.entity.onGround && Math.random() < 0.4) {
+          try { bot.setControlState('jump', true); } catch (e) {}
+          setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 110);
+        }
+
+        if (Date.now() - lastAttackAt >= attackCooldownMs()) {
+          lastAttackAt = Date.now();
+          try { bot.attack(target); attacked++; } catch (e) {}
+        }
+      }
+
+      await sleep(50);
+    }
+  } finally {
+    clearMoveControls();
+  }
+  return attacked > 0;
+}
+
+function doPvp(name) {
+  const targetName = String(name || '').replace(/[^a-zA-Z0-9_]/g, '');
+  if (!targetName) {
+    queueChat('PvP ke liye naam bolo, jaise: pvp AyaanXDeathh');
+    return;
+  }
+  if (bot && targetName.toLowerCase() === bot.username.toLowerCase()) return;
+  const target = getPlayerEntity(targetName);
+  if (!target) {
+    queueChat(`${targetName} dikh nahi raha, pehle paas aao.`);
+    return;
+  }
+  if (!ensurePathfinder()) return;
+  currentTask = { type: 'pvp', target: targetName, startedAt: Date.now() };
+  log(`pvp: fighting ${targetName}`);
+  queueChat(`PvP mode on: ${targetName}, aa ja!`);
+  void (async () => {
+    try {
+      await proFight(() => getPlayerEntity(targetName), { maxMs: 60000, retreatHealth: 6 });
+      log(`pvp ${targetName} finished`);
+    } catch (e) {
+      log('pvp error:', e.message);
+    } finally {
+      if (currentTask && currentTask.type === 'pvp') currentTask = null;
+    }
+  })();
+}
+
+function startGrind(mode, anchor, radius) {
+  clearGrindTimer();
+  grindGen++;
+  grindMode = ['mobs', 'mine', 'farm'].includes(mode) ? mode : 'mobs';
+  grindRadius = Math.max(8, Math.min(64, Number(radius) || 24));
+  grindAnchor = anchor || (bot && bot.entity ? bot.entity.position.clone() : null);
+  grindBusy = false;
+  grindStats.kills = 0;
+  grindStats.mined = 0;
+  grindStats.harvested = 0;
+  grindStats.dug = 0;
+  saveState();
+  log(`grind started: ${grindMode} anchor=${grindAnchor ? grindAnchor.toString() : '?'} radius=${grindRadius}`);
+  void grindLoop(grindGen);
+}
+
+function stopGrind() {
+  clearGrindTimer();
+  grindGen++;
+  fightToken++;
+  grindMode = null;
+  grindAnchor = null;
+  grindBusy = false;
+  currentTask = null;
+  saveState();
+  log(`grind stopped (fights ${grindStats.kills}, mined ${grindStats.mined}, crops ${grindStats.harvested}, dug ${grindStats.dug})`);
+}
+
+function resumeGrind() {
+  if (!grindMode || !bot || !bot.entity) return;
+  if (grindMode === 'mobs') {
+    grindAnchor = bot.entity.position.clone();
+  } else if (grindAnchor && grindAnchor.distanceTo(bot.entity.position) > 128) {
+    log(`grind anchor too far (${Math.round(grindAnchor.distanceTo(bot.entity.position))} blocks), stopping grind`);
+    stopGrind();
+    return;
+  }
+  log(`resuming grind: ${grindMode}`);
+  startGrind(grindMode, grindAnchor, grindRadius);
+}
+
+async function grindLoop(gen) {
+  if (gen !== grindGen || !grindMode || !bot || !bot.entity) return;
+  if (grindBusy) return;
+  grindBusy = true;
+  try {
+    // Har cycle se pehle survival check.
+    if (typeof bot.food === 'number' && bot.food <= 16) await tryEat();
+    if (grindMode === 'mobs') await grindMobsOnce();
+    else if (grindMode === 'mine') await grindMineOnce();
+    else if (grindMode === 'farm') await grindFarmOnce();
+    await grindAntiStuck(gen);
+  } catch (e) {
+    log('grind error:', e && e.message ? e.message : e);
+  } finally {
+    grindBusy = false;
+  }
+  if (gen === grindGen && grindMode && bot && bot.entity) {
+    clearGrindTimer();
+    grindTimer = setTimeout(() => { void grindLoop(gen); }, 80);
+  }
+}
+
+// Grind me bot ek hi jagah phansa rahe to nikal do.
+async function grindAntiStuck(gen) {
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position;
+  const key = `${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)}`;
+  if (grindAntiStuck.key !== key) {
+    grindAntiStuck.key = key;
+    grindAntiStuck.same = 0;
+    return;
+  }
+  grindAntiStuck.same = (grindAntiStuck.same || 0) + 1;
+  if (grindAntiStuck.same >= 15) {
+    grindAntiStuck.same = 0;
+    grindAntiStuck.key = '';
+    log('grind: stuck for a while, unsticking');
+    try { bot.pathfinder.setGoal(null); } catch (e) {}
+    if (gen === grindGen) await unstick();
+  }
+}
+
+async function grindMobsOnce() {
+  if (!ensurePathfinder() || !bot.entity) return;
+  const anchor = grindAnchor || bot.entity.position;
+  const lowHP = typeof bot.health === 'number' && bot.health <= 10;
+  const SKIP_WHEN_HURT = ['creeper', 'warden', 'ravager', 'ghast', 'blaze', 'witch', 'piglin_brute'];
+  const findMob = () => bot.nearestEntity((e) =>
+    e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
+    e.position.distanceTo(anchor) <= grindRadius &&
+    (!lowHP || !SKIP_WHEN_HURT.includes(e.name))
+  );
+  let ent = findMob();
+
+  // Zameen par pada loot pehle utha lo.
+  const drops = Object.values(bot.entities).filter((e) =>
+    e && e !== bot.entity && e.position &&
+    (e.name === 'item' || e.entityType === 'item') &&
+    e.position.distanceTo(bot.entity.position) <= 12
+  );
+  if (drops.length >= 4) {
+    await collectNearbyItems(12);
+    if (!ent) ent = findMob();
+  }
+
+  if (!ent) {
+    // Mob nahi mila: anchor ke paas raho ya naya area scout karo.
+    if (Date.now() - (grindMobsOnce.lastWander || 0) > 6000) {
+      grindMobsOnce.lastWander = Date.now();
+      const distToAnchor = bot.entity.position.distanceTo(anchor);
+      log(`grind: no mobs, ${distToAnchor > grindRadius * 0.7 ? 'returning to anchor' : 'scouting new spot'}`);
+      try {
+        if (distToAnchor > grindRadius * 0.7) {
+          await gotoGoal(new pathfinderLib.goals.GoalNear(anchor.x, anchor.y, anchor.z, 4), 12000);
+        } else {
+          const angle = Math.random() * Math.PI * 2;
+          const dist = 8 + Math.random() * 14;
+          await gotoGoal(new pathfinderLib.goals.GoalNear(
+            anchor.x + Math.cos(angle) * dist,
+            anchor.y,
+            anchor.z + Math.sin(angle) * dist,
+            3
+          ), 12000);
+        }
+      } catch (e) {}
+    }
+    return;
+  }
+
+  currentTask = { type: 'grind-mobs', target: ent.name, startedAt: Date.now() };
+  log(`grind: attacking ${ent.name} (hp ${bot.health})`);
+  try {
+    await equipBestWeapon();
+    const hit = await proFight(findMob, { maxMs: 25000, retreatHealth: 9, anchor });
+    if (hit) grindStats.kills++;
+    await collectNearbyItems(12);
+  } catch (e) {
+    log('grind mob error:', e.message);
+  } finally {
+    currentTask = null;
+  }
+}
+
+// Ore ki value ke hisaab se priority (diamond/emerald pehle).
+const ORE_PRIORITY = [
+  'ancient_debris',
+  'diamond_ore', 'deepslate_diamond_ore',
+  'emerald_ore', 'deepslate_emerald_ore',
+  'gold_ore', 'deepslate_gold_ore',
+  'iron_ore', 'deepslate_iron_ore',
+  'lapis_ore', 'deepslate_lapis_ore',
+  'redstone_ore', 'deepslate_redstone_ore',
+  'copper_ore', 'deepslate_copper_ore',
+  'coal_ore', 'deepslate_coal_ore',
+  'nether_quartz_ore', 'nether_gold_ore',
+];
+
+function oreScore(name) {
+  const i = ORE_PRIORITY.indexOf(name);
+  return i === -1 ? 999 : i;
+}
+
+// Andhere me torch laga do (mining grind ke liye).
+async function maybePlaceTorch() {
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position.floored();
+  const here = bot.blockAt(p);
+  if (here && typeof here.light === 'number' && here.light >= 8) return;
+  const torch = bot.inventory.items().find((i) => i.name === 'torch');
+  if (!torch) return;
+  const ground = bot.blockAt(p.offset(0, -1, 0));
+  if (!ground || ground.boundingBox !== 'block') return;
+  try {
+    await bot.equip(torch, 'hand');
+    await bot.placeBlock(ground, new Vec3(0, 1, 0));
+    log('grind: placed torch');
+  } catch (e) {}
+}
+
+// Ore na mile to aage 1x2 tunnel khodo, taaki naye ores expose ho.
+async function grindTunnelStep() {
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position;
+  if (!grindTunnelStep.dir || Date.now() - (grindTunnelStep.dirAt || 0) > 5 * 60 * 1000) {
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    grindTunnelStep.dir = dirs[Math.floor(Math.random() * dirs.length)];
+    grindTunnelStep.dirAt = Date.now();
+    grindTunnelStep.len = 0;
+  }
+
+  await equipBestTool('pickaxe');
+
+  const [dx, dz] = grindTunnelStep.dir;
+  const feet = new Vec3(Math.floor(p.x) + dx, Math.floor(p.y), Math.floor(p.z) + dz);
+  let dug = 0;
+  for (const pos of [feet, feet.offset(0, 1, 0)]) {
+    const b = bot.blockAt(pos);
+    if (!b || b.boundingBox !== 'block') continue;
+    if (!b.diggable) continue;
+    if (/lava|water/.test(b.name)) continue;
+    const below = bot.blockAt(pos.offset(0, -1, 0));
+    if (below && /lava/.test(below.name)) continue;
+    try {
+      await bot.dig(b);
+      dug++;
+    } catch (e) {}
+  }
+
+  if (!dug) {
+    // Deewar/bedrock/lava — direction badlo.
+    grindTunnelStep.dir = null;
+    await wanderRandom(6);
+    return;
+  }
+
+  grindStats.dug += dug;
+  grindStats.mined += dug;
+  try { await walkToward(feet, 1200); } catch (e) {}
+  await collectNearbyItems(5);
+  await maybePlaceTorch();
+}
+
+async function grindMineOnce() {
+  if (!ensurePathfinder() || !bot.entity) return;
+  const anchor = grindAnchor || bot.entity.position;
+  const positions = bot.findBlocks({
+    matching: (b) => b && ORE_NAMES.has(b.name),
+    maxDistance: grindRadius,
+    count: 96,
+  });
+  const candidates = positions
+    .filter((p) => p.distanceTo(anchor) <= grindRadius)
+    .filter((p) => !isGrindBlacklisted(p))
+    .map((p) => ({ p, b: bot.blockAt(p) }))
+    .filter((c) => c.b && ORE_NAMES.has(c.b.name));
+
+  if (!candidates.length) {
+    if (Date.now() - (grindMineOnce.lastEmptyLog || 0) > 20000) {
+      grindMineOnce.lastEmptyLog = Date.now();
+      log('grind: no ores nearby, digging explore tunnel');
+    }
+    await grindTunnelStep();
+    return;
+  }
+
+  // Pehle valuable ore (diamond/emerald/gold) within reach, warna sabse paas wala.
+  const valuable = candidates.filter((c) =>
+    oreScore(c.b.name) <= 4 && c.p.distanceTo(bot.entity.position) <= 32
+  );
+  const pool = valuable.length ? valuable : candidates;
+  pool.sort((a, b) => a.p.distanceTo(bot.entity.position) - b.p.distanceTo(bot.entity.position));
+  const { p: pos, b: block } = pool[0];
+
+  currentTask = { type: 'grind-mine', target: block.name, startedAt: Date.now() };
+  try {
+    await gotoGoal(new pathfinderLib.goals.GoalNear(pos.x, pos.y, pos.z, 1), 15000);
+    const current = bot.blockAt(pos);
+    if (current && current.name === block.name) {
+      await equipBestTool('pickaxe');
+      await bot.dig(current);
+      grindStats.mined++;
+      log(`grind mined ${block.name} at ${pos}`);
+      await sleep(100);
+      await collectNearbyItems(6);
+      await maybePlaceTorch();
+    }
+  } catch (e) {
+    blacklistGrindPos(pos);
+    log('grind mine error:', e.message);
+  } finally {
+    currentTask = null;
+  }
+}
+
+async function grindFarmOnce() {
+  if (!ensurePathfinder() || !bot.entity) return;
+  const anchor = grindAnchor || bot.entity.position;
+  const positions = bot.findBlocks({
+    matching: (b) => b && CROPS[b.name] != null && b.metadata >= CROPS[b.name],
+    maxDistance: grindRadius,
+    count: 64,
+  });
+  const candidates = positions
+    .filter((p) => p.distanceTo(anchor) <= grindRadius)
+    .filter((p) => !isGrindBlacklisted(p))
+    .sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
+    .slice(0, 6);
+
+  for (const pos of candidates) {
+    const block = bot.blockAt(pos);
+    if (!block || CROPS[block.name] == null || block.metadata < CROPS[block.name]) continue;
+
+    currentTask = { type: 'grind-farm', target: block.name, startedAt: Date.now() };
+    try {
+      await gotoGoal(new pathfinderLib.goals.GoalNear(pos.x, pos.y, pos.z, 1), 15000);
+      const current = bot.blockAt(pos);
+      if (!current || CROPS[current.name] == null || current.metadata < CROPS[current.name]) continue;
+
+      await bot.dig(current);
+      grindStats.harvested++;
+      log(`grind harvested ${current.name} at ${pos}`);
+      await sleep(250);
+
+      const seedName = SEED_FOR[current.name];
+      const below = bot.blockAt(pos.offset(0, -1, 0));
+      if (seedName && below) {
+        const seed = bot.inventory.items().find((i) => i.name === seedName);
+        if (seed) {
+          try {
+            await bot.equip(seed, 'hand');
+            await bot.placeBlock(below, new Vec3(0, 1, 0));
+          } catch (e) {
+            log('replant error:', e.message);
+          }
+        }
+      }
+      await collectNearbyItems(5);
+    } catch (e) {
+      blacklistGrindPos(pos);
+      log('grind farm error:', e.message);
+    } finally {
+      currentTask = null;
+    }
+  }
+  await collectNearbyItems(6);
+}
+
+function doGrind(args) {
+  const raw = String(args.mode || args.type || '').toLowerCase();
+  let mode = 'mobs';
+  if (/mine|mining|ore|khodo|khan/.test(raw)) mode = 'mine';
+  else if (/farm|crop|kheti|khet/.test(raw)) mode = 'farm';
+  else if (/mob|kill|fight|hostile|grind/.test(raw)) mode = 'mobs';
+
+  const x = Number(args.x);
+  const y = Number(args.y);
+  const z = Number(args.z);
+  const anchor = [x, y, z].every(Number.isFinite)
+    ? new Vec3(x, y, z)
+    : (bot && bot.entity ? bot.entity.position.clone() : null);
+
+  startGrind(mode, anchor, Number(args.radius) || 24);
+}
+
+// ===== minebot-main style tasks: mine 3x3 / boxmine / deposit / status =====
+let tunnelGen = 0;
+let tunnelBusy = false;
+let roomGen = 0;
+let roomBusy = false;
+
+function stopAreaMine() {
+  tunnelGen++;
+  roomGen++;
+  tunnelBusy = false;
+  roomBusy = false;
+}
+
+function canDigBlock(b) {
+  if (!b || b.boundingBox !== 'block' || !b.diggable) return false;
+  return !/bedrock|obsidian|lava|water|chest|barrel|furnace|crafting_table|torch|sign|ladder|glass|door|_bed$|shulker/.test(b.name);
+}
+
+async function digColumnAt(pos, height) {
+  let dug = 0;
+  for (let dy = 0; dy < height; dy++) {
+    if (!bot || !bot.entity) break;
+    const b = bot.blockAt(pos.offset(0, dy, 0));
+    if (!canDigBlock(b)) continue;
+    const eye = bot.entity.position.offset(0, bot.entity.height || 1.62, 0);
+    if (b.position.distanceTo(eye) > 4.2) break;
+    try {
+      await bot.dig(b, true);
+      dug++;
+    } catch (e) {}
+    await sleep(25);
+  }
+  return dug;
+}
+
+// "mine 3x3" — seedha tunnel: cross-section saaf karo, phir aage badho.
+async function doTunnel(args) {
+  if (!ensurePathfinder() || !bot || !bot.entity) return;
+  const width = Math.max(1, Math.min(5, Number(args.width) || 3));
+  const height = Math.max(2, Math.min(4, Number(args.height) || 3));
+  const steps = Math.max(4, Math.min(512, Number(args.count) || 64));
+  const half = Math.floor((width - 1) / 2);
+
+  stopGrind();
+  stopWood();
+  const gen = ++tunnelGen;
+  tunnelBusy = true;
+  currentTask = { type: 'tunnel', target: `${width}x${height}`, startedAt: Date.now() };
+  log(`tunnel start: ${width}x${height}, ${steps} steps`);
+
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  let dir = dirs[Math.floor(Math.random() * dirs.length)];
+  let mined = 0;
+  let blocked = 0;
+  const startY = bot.entity.position.y;
+
+  try {
+    await equipBestTool('pickaxe');
+    for (let step = 0; step < steps; step++) {
+      if (gen !== tunnelGen || !bot || !bot.entity) break;
+
+      // Tunnel ke beech me 4+ block neeche gir gaya = cave me bhatak raha hai, band karo.
+      if (bot.entity.position.y < startY - 4) {
+        log('tunnel: fell too deep, stopping (surface ke liye "surface" bolo)');
+        break;
+      }
+
+      const p = bot.entity.position.floored();
+      const perp = [-dir[1], dir[0]];
+      let dug = 0;
+
+      for (let dx = -half; dx <= half; dx++) {
+        const col = new Vec3(
+          p.x + dir[0] + perp[0] * dx,
+          p.y,
+          p.z + dir[1] + perp[1] * dx
+        );
+        dug += await digColumnAt(col, height);
+      }
+
+      if (!dug) {
+        const front = new Vec3(p.x + dir[0], p.y, p.z + dir[1]);
+        const solid = (b) => !!b && b.boundingBox === 'block';
+        // Aage pehle se khula hai (cave/air) — kuch todna nahi, bas aage badho.
+        if (!solid(bot.blockAt(front)) && !solid(bot.blockAt(front.offset(0, 1, 0)))) {
+          const ground = bot.blockAt(front.offset(0, -1, 0));
+          // Aage khadda/cliff hai to mat kudo — direction badlo, warna bot cave me gir ke bhatak jata hai.
+          if (!solid(ground)) {
+            blocked++;
+            dir = dirs[(dirs.findIndex((d) => d[0] === dir[0] && d[1] === dir[1]) + 1) % dirs.length];
+            log('tunnel: aage khadda hai, direction change');
+            if (blocked > 4) { log('tunnel: jagah kharab hai, stopping'); break; }
+            continue;
+          }
+          await walkToward(front, 450);
+          if (step % 8 === 0) await maybePlaceTorch();
+          continue;
+        }
+        blocked++;
+        dir = dirs[(dirs.findIndex((d) => d[0] === dir[0] && d[1] === dir[1]) + 1) % dirs.length];
+        log('tunnel: blocked, direction change');
+        if (blocked > 4) { log("tunnel: can't dig further, stopping"); break; }
+        continue;
+      }
+      blocked = 0;
+      mined += dug;
+      grindStats.dug += dug;
+
+      await walkToward(new Vec3(p.x + dir[0], p.y, p.z + dir[1]), 900);
+      if (step % 6 === 0) await collectNearbyItems(6);
+      if (step % 8 === 0) await maybePlaceTorch();
+      if (typeof bot.food === 'number' && bot.food <= 14) await tryEat();
+    }
+    log(`tunnel done: ${mined} blocks at ${bot && bot.entity ? bot.entity.position.toString() : '?'}`);
+  } catch (e) {
+    log('tunnel error:', e && e.message ? e.message : e);
+  } finally {
+    tunnelBusy = false;
+    if (gen === tunnelGen) currentTask = null;
+    await collectNearbyItems(8);
+  }
+}
+
+// Pillar bana ke upar nikalo (pathfinder niche cave me upar ka rasta nahi dhoondh pata).
+async function pillarUp(targetY) {
+  if (!bot || !bot.entity) return false;
+  const scaffold = ['dirt', 'cobblestone', 'stone', 'netherrack', 'andesite', 'diorite', 'granite', 'sand', 'gravel', 'deepslate'];
+  let block = null;
+  for (const n of scaffold) {
+    const it = bot.inventory.items().find((i) => i.name === n);
+    if (it && it.count > 0) { block = it; break; }
+  }
+  if (!block) { log('surface: pillar ke liye block nahi hai (dirt/cobble)'); return false; }
+  try { await bot.equip(block, 'hand'); } catch (e) { return false; }
+
+  log(`surface: pillar up from y=${Math.round(bot.entity.position.y)} to ${targetY}`);
+  for (let i = 0; i < 80; i++) {
+    if (!bot || !bot.entity) return false;
+    if (bot.entity.position.y >= targetY - 1) return true;
+    const feet = bot.entity.position.floored();
+    const below = bot.blockAt(feet.offset(0, -1, 0));
+    if (!below || below.boundingBox !== 'block') { log('surface: niche zameen nahi mili, stop'); return false; }
+
+    const head2 = bot.blockAt(feet.offset(0, 2, 0));
+    if (head2 && head2.boundingBox === 'block' && head2.diggable) {
+      try { await bot.dig(head2); } catch (e) {}
+    }
+
+    try {
+      bot.setControlState('jump', true);
+      await sleep(240);
+      await bot.placeBlock(below, new Vec3(0, 1, 0));
+    } catch (e) {
+      // place fail ho gaya to agli attempt
+    } finally {
+      try { bot.setControlState('jump', false); } catch (e) {}
+    }
+    await sleep(180);
+    if (i % 5 === 4) {
+      const it = bot.inventory.items().find((x) => x.name === block.name);
+      if (!it) { log('surface: blocks khatam'); return false; }
+      try { await bot.equip(it, 'hand'); } catch (e) {}
+    }
+  }
+  return bot.entity.position.y >= targetY - 1;
+}
+
+// Spawn ke baad bot kisi hole/godown me band ho to khud nikaalo.
+async function autoRescue() {
+  if (!bot || !bot.entity || !pathfinderReady) return;
+  const start = bot.entity.position.clone();
+  let ok = false;
+  try {
+    ok = await gotoGoal(new pathfinderLib.goals.GoalNear(start.x + 3, start.y, start.z + 3, 1), 8000);
+  } catch (e) { ok = false; }
+  if (ok || start.distanceTo(bot.entity.position) > 2) return;
+
+  log(`rescue: bot boxed in at ${start.toString()}, digging out`);
+  await equipBestTool('pickaxe');
+  for (let i = 0; i < 3; i++) {
+    if (await digAhead()) {
+      await sleep(200);
+      if (start.distanceTo(bot.entity.position) > 1.5) { log('rescue: free'); return; }
+    }
+    try { await bot.look((bot.entity.yaw || 0) + Math.PI / 2, 0, true); } catch (e) {}
+  }
+  log('rescue: digging nahi chala, pillar up');
+  await pillarUp(start.y + 8);
+
+  if (start.distanceTo(bot.entity.position) > 2) return;
+  // Aakhri rasta: server ka /spawn — pond/hole me phansa bot yahan se pakka nikal jata hai.
+  log('rescue: kuch kaam nahi aaya, /spawn bhej raha hoon');
+  doCommand('spawn');
+  await sleep(5000);
+  log(`rescue: /spawn ke baad position ${bot && bot.entity ? bot.entity.position.toString() : '?'}`);
+}
+
+// "surface" — cave/hole me phansa bot ko upar zameen par le jao (pillar up).
+async function doSurface() {
+  if (!ensurePathfinder() || !bot || !bot.entity) return;
+  const p = bot.entity.position.floored();
+  if (p.y > 62) {
+    log(`surface: already upar hoon (y=${Math.round(p.y)})`);
+    queueChat(`Main pehle se upar hoon (y=${Math.round(p.y)}).`);
+    return;
+  }
+
+  currentTask = { type: 'surface', startedAt: Date.now() };
+  log(`surface: climbing from y=${Math.round(p.y)}`);
+  queueChat('Upar aa raha hoon, ek minute.');
+  try {
+    const targetY = Math.min(140, Math.round(p.y) + 40);
+    // Pehle normal path (seedhi/khaali jagah ho to), warna pillar.
+    try { await gotoGoal(new pathfinderLib.goals.GoalNear(p.x, p.y + 3, p.z, 1), 6000); } catch (e) {}
+    if (bot.entity.position.y < 62) await pillarUp(targetY);
+    const y = bot.entity.position.y;
+    log(`surface done: y=${Math.round(y)}`);
+    queueChat(y > 62 ? `Upar aa gaya (y=${Math.round(y)}).` : `Sirf y=${Math.round(y)} tak aa paya, upar rasta band hai.`);
+  } catch (e) {
+    log('surface error:', e && e.message ? e.message : e);
+  } finally {
+    if (currentTask && currentTask.type === 'surface') currentTask = null;
+  }
+}
+
+// "boxmine" / "mine room 7" — paas me kamra khod do.
+async function doRoomMine(args) {
+  if (!ensurePathfinder() || !bot || !bot.entity) return;
+  const size = Math.max(3, Math.min(15, Number(args.size) || 5));
+  const height = Math.max(2, Math.min(6, Number(args.height) || 3));
+  stopGrind();
+  stopWood();
+  const gen = ++roomGen;
+  roomBusy = true;
+  const origin = bot.entity.position.floored();
+
+  // Centre se bahar ki taraf khodo, taaki bot hamesha khuli jagah pe khada rahe.
+  const cols = [];
+  for (let dx = 0; dx < size; dx++) {
+    for (let dz = 0; dz < size; dz++) {
+      for (const sx of dx === 0 ? [0] : [dx, -dx]) {
+        for (const sz of dz === 0 ? [0] : [dz, -dz]) cols.push([sx, sz]);
+      }
+    }
+  }
+  cols.sort((a, b) => (a[0] * a[0] + a[1] * a[1]) - (b[0] * b[0] + b[1] * b[1]));
+
+  currentTask = { type: 'roommine', target: `${size}x${size}x${height}`, startedAt: Date.now() };
+  log(`roommine start: ${size}x${size}x${height}`);
+
+  let mined = 0;
+  try {
+    await equipBestTool('pickaxe');
+    for (const [dx, dz] of cols) {
+      if (gen !== roomGen || !bot || !bot.entity) break;
+      const col = new Vec3(origin.x + dx, origin.y, origin.z + dz);
+      let dug = await digColumnAt(col, height);
+      if (!dug) {
+        // Reach me nahi hai: paas ja ke dobara try karo.
+        try { await gotoGoal(new pathfinderLib.goals.GoalNear(col.x, col.y + 1, col.z, 1), 5000); } catch (e) {}
+        dug = await digColumnAt(col, height);
+      }
+      mined += dug;
+      grindStats.dug += dug;
+      if (mined && mined % 24 < dug) await collectNearbyItems(6);
+      if (typeof bot.food === 'number' && bot.food <= 14) await tryEat();
+    }
+    log(`roommine done: ${mined} blocks`);
+    queueChat(`Kamra khod diya (${size}x${size}x${height}, ${mined} blocks).`);
+  } catch (e) {
+    log('roommine error:', e && e.message ? e.message : e);
+  } finally {
+    roomBusy = false;
+    if (gen === roomGen) currentTask = null;
+    await collectNearbyItems(8);
+  }
+}
+
+// minebot style "status" report.
+function doStatus() {
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position;
+  const hp = typeof bot.health === 'number' ? Math.round(bot.health) : '?';
+  const food = typeof bot.food === 'number' ? Math.round(bot.food) : '?';
+  const dim = bot.game && bot.game.dimension ? bot.game.dimension.replace('minecraft:', '') : '?';
+  const grind = grindMode
+    ? `${grindMode} (${grindStats.kills}k/${grindStats.mined}m/${grindStats.harvested}c)`
+    : 'off';
+  const doing = tunnelBusy ? 'tunnel' : roomBusy ? 'room' : (currentTask ? currentTask.type : 'idle');
+  queueChat(`HP ${hp}/20, food ${food}/20, ${dim} ${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)} | grind ${grind} | wood ${countLogs()} | ${doing}`);
+  log('task status');
+}
+
+// ===== Biome discovery + memory =====
+function loadBiomes() {
+  if (biomesLoaded) return biomes;
+  biomesLoaded = true;
+  try {
+    if (fs.existsSync(BIOMES_FILE)) {
+      const data = JSON.parse(fs.readFileSync(BIOMES_FILE, 'utf8'));
+      if (data && typeof data === 'object') biomes = data;
+    }
+  } catch (e) {
+    log('biomes load error:', e.message);
+  }
+  return biomes;
+}
+
+function saveBiomes() {
+  try {
+    fs.writeFileSync(BIOMES_FILE, JSON.stringify(biomes, null, 2), 'utf8');
+  } catch (e) {
+    log('biomes save error:', e.message);
+  }
+}
+
+function biomeNameAt(pos) {
+  try {
+    const b = bot.blockAt(pos.floored());
+    if (!b || !b.biome) return null;
+    const bi = b.biome;
+    if (typeof bi === 'string') return bi.replace('minecraft:', '');
+    return (bi.name || bi.displayName || '').replace('minecraft:', '') || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Naya biome mile to file me coords ke sath yaad rakho. Naya mila to true.
+function recordBiome(quiet) {
+  loadBiomes();
+  if (!bot || !bot.entity) return false;
+  const p = bot.entity.position.floored();
+  const name = biomeNameAt(p);
+  if (!name || name === 'unknown' || name === 'the_void') return false;
+  if (biomes[name]) return false;
+  const dim = bot.game && bot.game.dimension ? bot.game.dimension.replace('minecraft:', '') : '?';
+  biomes[name] = { x: p.x, y: p.y, z: p.z, dimension: dim, foundAt: Date.now() };
+  saveBiomes();
+  const count = Object.keys(biomes).length;
+  log(`biome discovered: ${name} at ${p.x},${p.y},${p.z} (${dim}) total=${count}`);
+  if (!quiet) queueChat(`Naya biome mila: ${name} @ ${p.x},${p.y},${p.z} (${count} biomes yaad hai)`);
+  return true;
+}
+
+// "explore" / "biome dhoondo" — ghoom ke naye biome discover karo aur coords yaad rakho.
+async function doExplore(args, job) {
+  if (!ensurePathfinder() || !bot || !bot.entity) return;
+  const minutes = Math.max(1, Math.min(60, Number(args.minutes) || 5));
+  stopGrind();
+  stopWood();
+  exploreGen++;
+  const gen = exploreGen;
+  exploreBusy = true;
+  currentTask = { type: 'explore', startedAt: Date.now() };
+  const until = Date.now() + minutes * 60000;
+  log(`explore start: ${minutes} min tak ghoomunga (biomes: ${Object.keys(loadBiomes()).length})`);
+  queueChat(`Chal biome dhoondne nikalta hoon (${minutes} min).`);
+
+  let found = 0;
+  try {
+    recordBiome(true);
+    let rounds = 0;
+    while (gen === exploreGen && Date.now() < until && bot && bot.entity) {
+      rounds++;
+      const p = bot.entity.position;
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 40 + Math.random() * 60;
+      const target = new Vec3(p.x + Math.cos(angle) * dist, p.y, p.z + Math.sin(angle) * dist);
+      try {
+        await gotoGoal(new pathfinderLib.goals.GoalNear(target.x, target.y, target.z, 5), 25000);
+      } catch (e) {
+        log('explore move error:', e && e.message ? e.message : e);
+      }
+      if (gen !== exploreGen || !bot || !bot.entity) break;
+      if (recordBiome()) found++;
+      await collectNearbyItems(6);
+      if (typeof bot.food === 'number' && bot.food <= 16) await tryEat();
+      if (rounds % 3 === 0) log(`explore: ${Math.round((until - Date.now()) / 1000)}s left, ${Object.keys(biomes).length} biomes known`);
+    }
+    log(`explore done: ${found} naye biomes, total ${Object.keys(loadBiomes()).length}`);
+    queueChat(`Ghoom ke ${found} naye biome mile. Total ${Object.keys(loadBiomes()).length} yaad hain.`);
+  } catch (e) {
+    log('explore error:', e && e.message ? e.message : e);
+  } finally {
+    exploreBusy = false;
+    if (gen === exploreGen) currentTask = null;
+  }
+}
+
+// "biomes" — kahan kahan ghooma, coords batao.
+function doBiomes() {
+  loadBiomes();
+  const names = Object.keys(biomes);
+  if (!names.length) {
+    queueChat('Abhi tak koi biome yaad nahi hai — "explore" bolo.');
+    return;
+  }
+  const list = names.slice(-6).map((n) => `${n}(${biomes[n].x},${biomes[n].z})`).join(', ');
+  queueChat(`Biomes (${names.length}): ${list}${names.length > 6 ? ' ...' : ''}`);
+  log(`biomes list: ${names.join(', ')}`);
+}
+
+// "debug" — bot ke aas-paas ke blocks log me dump karo (diagnostics).
+function doDebug() {
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position.floored();
+  const lines = [];
+  for (let dy = -1; dy <= 2; dy++) {
+    const row = [];
+    for (let dx = -2; dx <= 2; dx++) {
+      const b = bot.blockAt(p.offset(dx, dy, 0));
+      row.push(b ? b.name.replace('minecraft:', '') : '?');
+    }
+    lines.push(`y${dy >= 0 ? '+' : ''}${dy}: ${row.join(' | ')}`);
+  }
+  log(`debug at ${p} hp=${Math.round(bot.health)} food=${bot.food} yaw=${(bot.entity.yaw || 0).toFixed(2)}`);
+  for (const l of lines) log(`debug ${l}`);
+  log(`debug inventory: ${bot.inventory.items().map((i) => `${i.name}x${i.count}`).join(', ') || 'empty'}`);
+  log(`debug goal=${bot.pathfinder && bot.pathfinder.goal ? 'set' : 'none'} onGround=${bot.entity.onGround}`);
+}
+
+// "inventory" — minebot style list.
+function doInventory() {
+  if (!bot || !bot.inventory) return;
+  const items = bot.inventory.items();
+  if (!items.length) { queueChat('Bag khali hai bhai.'); return; }
+  const list = items.slice(0, 8).map((i) => `${i.name}x${i.count}`).join(', ');
+  queueChat(`Bag: ${list}${items.length > 8 ? ` +${items.length - 8} aur` : ''}`);
+  log(`task inventory: ${items.map((i) => `${i.name}x${i.count}`).join(', ')}`);
+}
+
+// "deposit" — paas ke chest me saaman rakh do.
+async function doDeposit() {
+  if (!ensurePathfinder() || !bot || !bot.entity) return;
+  const chest = bot.findBlock({
+    matching: (b) => b && /^(chest|trapped_chest|barrel)$/.test(b.name),
+    maxDistance: 16,
+  });
+  if (!chest) {
+    queueChat('Paas me koi chest nahi mila (16 blocks me).');
+    log('deposit: no chest within 16 blocks');
+    return;
+  }
+
+  const keep = (n) =>
+    /_pickaxe$|_axe$|_shovel$|_sword$|_hoe$|helmet$|chestplate$|leggings$|boots$|shield$|torch$|bread$|cooked_|apple$|golden_apple|crafting_table$/.test(n) ||
+    n === 'dirt' || n === 'cobblestone';
+
+  currentTask = { type: 'deposit', startedAt: Date.now() };
+  let stored = 0;
+  try {
+    await gotoGoal(new pathfinderLib.goals.GoalNear(chest.position.x, chest.position.y, chest.position.z, 2), 12000);
+    const container = await bot.openContainer(chest);
+    try {
+      for (const item of bot.inventory.items()) {
+        if (keep(item.name)) continue;
+        try {
+          await container.deposit(item.type, null, item.count);
+          stored += item.count;
+        } catch (e) {}
+      }
+    } finally {
+      container.close();
+    }
+    log(`deposit: stored ${stored} items in chest at ${chest.position}`);
+    queueChat(`Chest me ${stored} items rakh diye.`);
+  } catch (e) {
+    log('deposit error:', e && e.message ? e.message : e);
+    queueChat('Chest khol nahi paya, shayad locked hai.');
+  } finally {
+    if (currentTask && currentTask.type === 'deposit') currentTask = null;
+  }
+}
+
+function isTreeLogName(name) {
+  return /(_log|_wood|_stem)$/.test(name) && !name.startsWith('stripped_');
+}
+
+function countLogs() {
+  if (!bot) return 0;
+  return bot.inventory.items()
+    .filter((i) => isTreeLogName(i.name))
+    .reduce((n, i) => n + i.count, 0);
+}
+
+function findAxe() {
+  if (!bot) return null;
+  return bot.inventory.items().find((i) => /_axe$/.test(i.name)) || null;
+}
+
+function hasLeavesNear(pos) {
+  if (!bot) return false;
+  for (let dx = -3; dx <= 3; dx += 1) {
+    for (let dy = -2; dy <= 5; dy += 1) {
+      for (let dz = -3; dz <= 3; dz += 1) {
+        const b = bot.blockAt(pos.offset(dx, dy, dz));
+        if (b && (/_leaves$/.test(b.name) || b.name === 'leaves')) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findNearestTreeLog(maxDist = 64) {
+  if (!bot || !bot.entity) return null;
+  const positions = bot.findBlocks({
+    matching: (b) => b && isTreeLogName(b.name),
+    maxDistance: maxDist,
+    count: 128,
+  });
+  if (!positions.length) return null;
+  // Sirf trunk ka sabse neeche wala log lo (warna upar wala log unreachable hota hai).
+  const bases = positions.filter((p) => {
+    const below = bot.blockAt(p.offset(0, -1, 0));
+    return !below || !isTreeLogName(below.name);
+  });
+  const pool = bases.length ? bases : positions;
+  // Pehle leaves wale (asli tree) dhundo, na mile to koi bhi base log chalega.
+  const withLeaves = pool.filter((p) => hasLeavesNear(p));
+  const finalPool = (withLeaves.length ? withLeaves : pool)
+    .filter((p) => !isTreeBlacklisted(p));
+  finalPool.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+  return finalPool[0] || null;
+}
+
+async function wanderRandom(dist = 12) {
+  if (!bot || !bot.entity || !pathfinderReady) return;
+  try {
+    const angle = Math.random() * Math.PI * 2;
+    const d = 6 + Math.random() * dist;
+    const p = bot.entity.position;
+    await gotoGoal(new pathfinderLib.goals.GoalNear(
+      p.x + Math.cos(angle) * d,
+      p.y,
+      p.z + Math.sin(angle) * d,
+      2
+    ), 12000);
+  } catch (e) {}
+}
+
+async function walkToward(target, ms = 3000) {
+  if (!bot || !bot.entity) return;
+  try { bot.pathfinder.setGoal(null); } catch (e) {}
+  const end = Date.now() + ms;
+  while (Date.now() < end && bot && bot.entity) {
+    try {
+      const dx = (target.x + 0.5) - bot.entity.position.x;
+      const dz = (target.z + 0.5) - bot.entity.position.z;
+      const yaw = Math.atan2(-dx, -dz);
+      await bot.look(yaw, 0, true);
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', true);
+      if (bot.entity.onGround && Math.random() < 0.25) {
+        bot.setControlState('jump', true);
+        setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 120);
+      }
+    } catch (e) {}
+    await sleep(60);
+  }
+  clearMoveControls();
+}
+
+async function chopLogAt(pos) {
+  if (!bot || !bot.entity) return false;
+  const inReach = () => {
+    if (!bot || !bot.entity) return false;
+    const eye = bot.entity.position.offset(0, bot.entity.height || 1.62, 0);
+    const b = bot.blockAt(pos);
+    return !!b && isTreeLogName(b.name) && b.position.distanceTo(eye) <= 4.4;
+  };
+
+  try {
+    if (!inReach()) {
+      const { goals } = pathfinderLib;
+      // Staged path: pehle 6 block paas, phir 3. Seedha GoalNear(1) bade ilaake me timeout kha jata hai.
+      try { await gotoGoal(new goals.GoalNear(pos.x, pos.y, pos.z, 6), 10000); } catch (e) {}
+      if (!inReach()) {
+        try { await gotoGoal(new goals.GoalNear(pos.x, pos.y, pos.z, 3), 15000); } catch (e) { log('wood chop error:', e.message); }
+      }
+      // Path fail ho gaya to seedha tree ki taraf bhaago.
+      if (!inReach()) await walkToward(pos, 2500);
+    }
+
+    let block = bot.blockAt(pos);
+    if (!block || !isTreeLogName(block.name)) return false;
+
+    if (!inReach()) {
+      await walkToward(pos, 1800);
+      block = bot.blockAt(pos);
+      if (!block || !isTreeLogName(block.name)) return false;
+      if (!inReach()) {
+        log('wood: tree still out of reach');
+        return false;
+      }
+    }
+
+    let chopped = 0;
+    const eye = bot.entity.position.offset(0, bot.entity.height || 1.62, 0);
+    // Seedha trunk upar tak kaato (reach ke andar, max 8).
+    for (let i = 0; i < 8; i++) {
+      const b = bot.blockAt(pos.offset(0, i, 0));
+      if (!b || !isTreeLogName(b.name)) break;
+      if (b.position.distanceTo(eye) > 4.2) break;
+      try {
+        await bot.dig(b);
+        chopped++;
+        log(`wood: chopped ${b.name} at ${b.position}`);
+        await sleep(80);
+      } catch (e) {
+        log('wood chop error:', e.message);
+        break;
+      }
+    }
+    return chopped > 0;
+  } catch (e) {
+    log('wood chop error:', e.message);
+    return false;
+  }
+}
+
+async function placeBlockNear(itemName) {
+  if (!bot || !bot.entity) return null;
+
+  // Agar paas me pehle se crafting table hai to use karo.
+  if (itemName === 'crafting_table') {
+    const existing = bot.findBlock({
+      matching: (b) => b && b.name === 'crafting_table',
+      maxDistance: 16,
+    });
+    if (existing) return existing;
+  }
+
+  const item = bot.inventory.items().find((i) => i.name === itemName);
+  if (!item) return null;
+  try { await bot.equip(item, 'hand'); } catch (e) { return null; }
+
+  const p = bot.entity.position;
+  const offsets = [];
+  for (const r of [2, 3, 1]) {
+    for (const [dx, dz] of [[r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, r], [r, -r], [-r, -r]]) {
+      offsets.push([dx, dz]);
+    }
+  }
+
+  for (const [dx, dz] of offsets) {
+    const targetPos = new Vec3(Math.floor(p.x + dx), Math.floor(p.y), Math.floor(p.z + dz));
+    const basePos = targetPos.offset(0, -1, 0);
+    const target = bot.blockAt(targetPos);
+    const base = bot.blockAt(basePos);
+    if (!target || !base) continue;
+    if (target.boundingBox !== 'empty') continue;
+    if (base.boundingBox !== 'block') continue;
+    // Bot khud target block me na aaye.
+    const center = targetPos.offset(0.5, 0, 0.5);
+    if (bot.entity.position.distanceTo(center) < 1.3) continue;
+    // Koi aur entity bhi target block me na ho.
+    const blocked = Object.values(bot.entities).some((e) =>
+      e && e !== bot.entity && e.position &&
+      Math.abs(e.position.x - center.x) < 0.8 &&
+      Math.abs(e.position.z - center.z) < 0.8 &&
+      Math.abs(e.position.y - targetPos.y) < 1.5
+    );
+    if (blocked) continue;
+
+    try {
+      await bot.lookAt(center.offset(0, 0.5, 0), true);
+      await bot.placeBlock(base, new Vec3(0, 1, 0));
+      const placed = bot.blockAt(targetPos);
+      if (placed && placed.name === itemName) {
+        log(`placed ${itemName} at ${targetPos}`);
+        return placed;
+      }
+    } catch (e) {
+      log('place block error:', e.message);
+    }
+  }
+  return null;
+}
+
+async function craftFirst(recipes, count, table) {
+  for (const recipe of recipes || []) {
+    try {
+      await bot.craft(recipe, count, table);
+      return true;
+    } catch (e) {
+      log('craft attempt failed:', e.message);
+    }
+  }
+  return false;
+}
+
+async function craftWoodenAxe(gen) {
+  if (!bot || !bot.entity) return null;
+  try {
+    const mcData = require('minecraft-data')(bot.version);
+
+    // 3 logs chahiye: table + sticks + axe ke liye.
+    let guard = 0;
+    while (countLogs() < 3 && guard < 8) {
+      if (gen !== woodGen) return null;
+      guard++;
+      const pos = findNearestTreeLog(64);
+      if (!pos) {
+        await wanderRandom(16);
+        continue;
+      }
+      await chopLogAt(pos);
+      await collectNearbyItems(8);
+    }
+    if (countLogs() < 1) return null;
+
+    // Saare logs ko planks me badlo.
+    const totalLogs = countLogs();
+    for (let i = 0; i < totalLogs; i++) {
+      if (gen !== woodGen) return null;
+      const log = bot.inventory.items().find((it) => isTreeLogName(it.name));
+      if (!log) break;
+      const plankName = log.name.replace(/(_log|_wood|_stem)$/, '_planks');
+      const plankItem = mcData.itemsByName[plankName];
+      if (!plankItem) break;
+      const recipes = bot.recipesFor(plankItem.id, null, 1, null);
+      if (!await craftFirst(recipes, 1, null)) break;
+    }
+
+    // Crafting table.
+    const tableItem = mcData.itemsByName.crafting_table;
+    let recipes = bot.recipesFor(tableItem.id, null, 1, null);
+    if (!await craftFirst(recipes, 1, null)) return null;
+    let tableBlock = await placeBlockNear('crafting_table');
+    if (!tableBlock) {
+      await wanderRandom(4);
+      tableBlock = await placeBlockNear('crafting_table');
+    }
+    if (!tableBlock) return null;
+
+    // Sticks.
+    const stickItem = mcData.itemsByName.stick;
+    recipes = bot.recipesFor(stickItem.id, null, 1, null);
+    if (!await craftFirst(recipes, 1, null)) return null;
+
+    // Wooden axe.
+    const axeItem = mcData.itemsByName.wooden_axe;
+    recipes = bot.recipesFor(axeItem.id, null, 1, tableBlock);
+    if (!await craftFirst(recipes, 1, tableBlock)) return null;
+
+    const axe = bot.inventory.items().find((i) => i.name === 'wooden_axe');
+    log(axe ? 'wood: crafted wooden axe' : 'wood: axe craft failed');
+    return axe || null;
+  } catch (e) {
+    log('wood craft error:', e.message);
+    return null;
+  }
+}
+
+async function dropWood() {
+  if (!bot) return 0;
+  const logs = bot.inventory.items().filter((i) => isTreeLogName(i.name));
+  let given = 0;
+  for (const log of logs) {
+    try {
+      await bot.toss(log.type, null, log.count);
+      given += log.count;
+    } catch (e) {
+      log('wood toss error:', e.message);
+    }
+  }
+  return given;
+}
+
+async function returnWoodTo(playerName, isWhisper, fallbackPos) {
+  if (!bot || !bot.entity) return;
+  let target = getPlayerEntity(playerName);
+  const targetPos = target ? target.position.clone() : (fallbackPos ? fallbackPos.clone() : null);
+
+  if (targetPos) {
+    try {
+      await gotoGoal(new pathfinderLib.goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), 30000);
+    } catch (e) {
+      log('wood return error:', e.message);
+    }
+  }
+
+  target = getPlayerEntity(playerName);
+  const nearPlayer = target && target.position.distanceTo(bot.entity.position) <= 6;
+  const nearFallback = targetPos && bot.entity.position.distanceTo(targetPos) <= 6;
+
+  if (nearPlayer || nearFallback) {
+    const given = await dropWood();
+    if (given > 0) {
+      queueChat(`Ye lo ${playerName}, ${given} wood. Aur chahiye to bolo.`, isWhisper ? playerName : null);
+      log(`wood: gave ${given} logs to ${playerName}`);
+    } else {
+      queueChat(`Wood nahi bacha ${playerName}.`, isWhisper ? playerName : null);
+    }
+  } else {
+    queueChat(`Wood mil gaya ${playerName}, par tum tak pahunch nahi paya. Mere paas ${countLogs()} logs hain.`, isWhisper ? playerName : null);
+  }
+}
+
+function stopWood() {
+  woodGen++;
+  fightToken++;
+  woodBusy = false;
+  woodReq = null;
+  currentTask = null;
+  try { if (bot && bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  try { if (bot && bot.pathfinder && bot.pathfinder.movements) bot.pathfinder.movements.canDig = false; } catch (e) {}
+  log('wood stopped');
+}
+
+function doWood(job, args) {
+  if (woodBusy) stopWood();
+  woodReq = null;
+  const gen = ++woodGen;
+  woodBusy = true;
+  void woodTask(job, args, gen);
+}
+
+async function woodTask(job, args, gen) {
+  if (!ensurePathfinder()) {
+    woodBusy = false;
+    return;
+  }
+  // Wood task me pathfinder leaves/dirt khol sakta hai (tree tak pahunchne ke liye).
+  try { if (bot.pathfinder && bot.pathfinder.movements) bot.pathfinder.movements.canDig = true; } catch (e) {}
+  const want = Math.max(1, Math.min(64, Number(args.count) || 16));
+  const recipient = args.to && bot.players && bot.players[args.to] ? args.to : job.name;
+  woodReq = { want, recipient, mined: 0, startedAt: Date.now(), done: false };
+  const requester = getPlayerEntity(recipient) || getPlayerEntity(job.name);
+  const fallbackPos = requester ? requester.position.clone() : null;
+  currentTask = { type: 'wood', target: recipient, startedAt: Date.now() };
+  queueChat(`Chalo ${job.name}, tree dhoond raha hoon...`, job.isWhisper ? job.name : null);
+
+  try {
+    // Agar player ne axe drop kiya hai to pehle utha lo.
+    await collectNearbyItems(16);
+    if (gen !== woodGen) return;
+
+    let axe = findAxe();
+    if (!axe) {
+      queueChat('Axe nahi hai, khud bana raha hoon...', job.isWhisper ? job.name : null);
+      axe = await craftWoodenAxe(gen);
+    }
+    if (gen !== woodGen) return;
+
+    if (axe) {
+      try {
+        await bot.equip(axe, 'hand');
+        log(`wood: using ${axe.name}`);
+      } catch (e) {
+        log('equip axe error:', e.message);
+      }
+    } else {
+      queueChat('Axe nahi bana, haath se tree todunga.', job.isWhisper ? job.name : null);
+    }
+
+    let mined = 0;
+    let emptySearches = 0;
+    for (let round = 0; round < 80 && countLogs() < want; round++) {
+      if (gen !== woodGen) return;
+      const pos = findNearestTreeLog(96);
+      if (!pos) {
+        emptySearches++;
+        if (emptySearches === 3) {
+          queueChat(`Tree dhoond raha hoon ${job.name}, thoda door ja raha hoon...`, job.isWhisper ? job.name : null);
+        }
+        if (emptySearches > 12) {
+          log('wood: no trees found after wandering');
+          break;
+        }
+        await wanderRandom(28);
+        if (gen !== woodGen) return;
+        continue;
+      }
+      emptySearches = 0;
+      const ok = await chopLogAt(pos);
+      if (ok) {
+        mined++;
+        if (woodReq) woodReq.mined = mined;
+      } else {
+        // Ye tree reach nahi ho raha — kuch der skip karo warna wahi loop chalega.
+        blacklistTree(pos);
+      }
+      await collectNearbyItems(8);
+    }
+
+    if (gen !== woodGen) return;
+    log(`wood: mined ${mined} logs, inventory ${countLogs()}`);
+    await returnWoodTo(recipient, job.isWhisper, fallbackPos);
+  } catch (e) {
+    log('wood task error:', e.message);
+    queueChat(`Wood task me error aa gaya ${job.name}.`, job.isWhisper ? job.name : null);
+  } finally {
+    try { if (bot && bot.pathfinder && bot.pathfinder.movements) bot.pathfinder.movements.canDig = false; } catch (e) {}
+    if (gen === woodGen) {
+      woodBusy = false;
+      if (woodReq) { woodReq.done = true; woodReq.finishedAt = Date.now(); }
+      if (currentTask && currentTask.type === 'wood') currentTask = null;
+    }
+  }
+}
+
+async function executeAction(action, args, job) {
+  if (!bot || !bot.entity) return;
+  action = normalizeAction(action);
+  if (action === 'none') return;
+  args = args && typeof args === 'object' ? args : {};
+
+  const ownerOnly = new Set(['mine', 'collect', 'drop', 'goto', 'home', 'sethome', 'spawn', 'eat', 'attack', 'pvp', 'stay', 'grind', 'wood', 'tunnel', 'roommine', 'deposit', 'surface', 'explore']);
+  if (ownerOnly.has(action) && !job.isOwner) {
+    log(`task ${action} from ${job.name} skipped (owner only)`);
+    return;
+  }
+
+  // Grind chal raha ho to owner ka movement/task command pehle grind rok de.
+  const movementTasks = new Set(['come', 'follow', 'goto', 'mine', 'collect', 'guard', 'home', 'spawn', 'sethome', 'attack', 'pvp', 'wood', 'tunnel', 'roommine', 'deposit']);
+  if (grindMode && movementTasks.has(action)) {
+    if (!job.isOwner) {
+      log(`task ${action} from ${job.name} ignored while grind active (owner only override)`);
+      return;
+    }
+    stopGrind();
+  }
+  if (woodBusy && movementTasks.has(action)) {
+    if (!job.isOwner) {
+      log(`task ${action} from ${job.name} ignored while wood task active (owner only override)`);
+      return;
+    }
+    stopWood();
+  }
+
+  try {
+    switch (action) {
+      case 'come': return doCome(job.name);
+      case 'follow': return doFollow(job.name);
+      case 'stop': return doStop(job.isOwner);
+      case 'jump': return doJump();
+      case 'say': return doSay(args.text);
+      case 'goto': return doGoto(args, job);
+      case 'mine': return doMine(args.block);
+      case 'collect': return doCollect();
+      case 'drop': return doDrop(args.item);
+      case 'guard': return doGuard();
+      case 'home': return doCommand('home', botHomeArg(args.name));
+      case 'spawn': return doCommand('spawn');
+      case 'sethome': return doCommand('sethome', botHomeArg(args.name));
+      case 'eat': return doEat();
+      case 'attack': return doAttack();
+      case 'pvp': return doPvp(args.target || args.name);
+      case 'grind': return doGrind(args);
+      case 'wood': return doWood(job, args);
+      case 'tunnel': return doTunnel(args);
+      case 'roommine': return doRoomMine(args);
+      case 'deposit': return doDeposit();
+      case 'status': return doStatus();
+      case 'inventory': return doInventory();
+      case 'surface': return doSurface();
+      case 'debug': return doDebug();
+      case 'explore': return doExplore(args, job);
+      case 'biomes': return doBiomes();
+      case 'stay': return postponeRotation(Number(args.hours) || 1, job.name, job.isWhisper);
+      default: return;
+    }
+  } catch (e) {
+    log(`action ${action} error:`, e && e.message ? e.message : e);
+  }
+}
+
+function setupPathfinder() {
+  pathfinderReady = false;
+  if (!pathfinderLib || !bot || !bot.pathfinder) return;
+  try {
+    const movements = new pathfinderLib.Movements(bot);
+    const byName = bot.registry && bot.registry.blocksByName ? bot.registry.blocksByName : {};
+
+    // Pro movement: sprint + parkour, safe drops, 1x1 tower nahi.
+    movements.canDig = false;
+    movements.allow1by1towers = true; // hole me phansa to pillar kar ke upar nikle
+    movements.allowParkour = true;
+    movements.allowSprinting = true;
+    movements.allowFreeMotion = false;
+    movements.dontMineUnderFallingBlock = true;
+    movements.dontCreateFlow = true;
+    movements.maxDropDown = 4;
+    movements.infiniteLiquidDropdownDistance = false;
+    movements.liquidCost = 6;
+    movements.entityCost = 4;
+
+    // Hole se nikalne ke liye blocks (pillar escape).
+    for (const name of ['dirt', 'cobblestone', 'netherrack']) {
+      if (bot.registry && bot.registry.itemsByName && bot.registry.itemsByName[name]) {
+        movements.scafoldingBlocks.push(bot.registry.itemsByName[name].id);
+      }
+    }
+
+    // Khatarnak blocks se door raho.
+    for (const name of ['cactus', 'magma_block', 'sweet_berry_bush', 'powder_snow']) {
+      if (byName[name]) movements.blocksToAvoid.add(byName[name].id);
+    }
+    // Paani me ghusna hi nahi — pathfinder wahan se nikal nahi pata.
+    if (byName.water) movements.blocksToAvoid.add(byName.water.id);
+
+    bot.pathfinder.setMovements(movements);
+    // Sadak par reliable: zyada soch, kam path-thrash (16ms pe recompute CPU khaata hai aur path badalta rehta hai).
+    bot.pathfinder.thinkTimeout = 5000;
+    bot.pathfinder.tickTimeout = 50;
+    pathfinderReady = true;
+    log('pathfinder ready (fast sprint+parkour, auto pillar escape)');
+  } catch (e) {
+    log('pathfinder setup error:', e.message);
+  }
+}
+
+function enqueueAI(job) {
+  if (aiQueue.length >= 40) aiQueue.shift();
+  aiQueue.push(job);
+  void pumpAI();
+}
+
+async function pumpAI() {
+  if (aiBusy) return;
+  aiBusy = true;
+  try {
+    while (aiQueue.length) {
+      const job = aiQueue.shift();
+      if (!bot || !bot.entity) continue;
+      try {
+        await processChat(job);
+      } catch (e) {
+        log('chat process error:', e && e.message ? e.message : e);
+      }
+      await sleep(120);
+    }
+  } finally {
+    aiBusy = false;
+  }
+}
+
+function isAddressedToBot(lower, isWhisper) {
+  if (isWhisper) return true;
+  const compact = lower.replace(/[^a-z0-9]/g, '');
+  const uname = String((bot && bot.username) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (uname && compact.includes(uname)) return true;
+  if (/afk[ _-]?bot\d*/i.test(lower)) return true;
+  return /\bbot\b/.test(lower);
+}
+
+function isProgressQuestion(lower) {
+  return /\b(kitn[aeiou]?|kitna|kitni|kitne|how many|progress|kya hua|hua kya|hogi|ho gi|ho gyi|ho gaya|complete|done|status|update|report)\b/.test(lower);
+}
+
+function busyProgressReply(name) {
+  if (woodReq) {
+    const state = woodReq.done ? 'task khatam' : 'chal raha hai';
+    return `Abhi ${woodReq.mined}/${woodReq.want} logs ho chuke hain ${name}, ${state}.`;
+  }
+  if (grindMode) return `Abhi ${grindMode} grind chal raha hai ${name}.`;
+  if (tunnelBusy) return `Abhi tunnel kaam chal raha hai ${name}.`;
+  if (roomBusy) return `Abhi room mining chal rahi hai ${name}.`;
+  if (exploreBusy) return `Abhi explore chal raha hai ${name}.`;
+  return null;
+}
+
+async function processChat(job) {
+  let result = null;
+
+  const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || exploreBusy ||
+    (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit', 'explore'].includes(currentTask.type));
+
+  // Busy task ke beech progress/sawaal par AI ka naya action start na ho.
+  if (busy && isProgressQuestion(job.lower)) {
+    const info = busyProgressReply(job.name);
+    if (info) {
+      log(`chat from ${job.name}${job.isWhisper ? ' (dm)' : ''}: ${job.raw} -> ${info} (progress)`);
+      await queueChat(info, job.isWhisper ? job.name : null);
+      return;
+    }
+  }
+
+  if (GEMINI_KEY) result = await askGemini(job);
+
+  const rule = parseTask(job.lower);
+  // High-confidence tasks: AI ka galat action/reply ho to bhi rule jeetega.
+  if (rule && ['wood', 'grind', 'pvp'].includes(rule.action)) {
+    result = result || {};
+    result.action = rule.action;
+    result.args = { ...(result.args || {}), ...rule.args };
+    result.reply = makeReply(job.name, job.lower);
+  }
+  if (!result || normalizeAction(result.action) === 'none') {
+    if (rule) {
+      result = result || {};
+      result.action = rule.action;
+      result.args = rule.args;
+      if (!result.reply) result.reply = makeReply(job.name, job.lower);
+    }
+  }
+
+  if (!result || !result.reply) {
+    result = result || {};
+    result.reply = makeReply(job.name, job.lower);
+  }
+
+  const reply = sanitizeReply(result.reply) || makeReply(job.name, job.lower);
+  const action = normalizeAction(result.action);
+  log(`chat from ${job.name}${job.isWhisper ? ' (dm)' : ''}: ${job.raw} -> ${reply}${action !== 'none' ? ` [${action}]` : ''}`);
+
+  await queueChat(reply, job.isWhisper ? job.name : null);
+  if (action !== 'none') await executeAction(action, result.args, job);
+}
+
+function handleChat(username, message, isWhisper) {
+  if (!bot || !bot.entity) return;
+  if (!username || username === bot.username) return;
+
+  const raw = String(message || '').trim();
+  if (!raw) return;
+
+  // ClearLag/Server jaise plugin messages ko ignore karo.
+  if (/^(clearlag|server|console|system)$/i.test(username)) return;
+  if (!bot.players || !bot.players[username]) {
+    log(`ignored chat from non-player ${username}`);
+    return;
+  }
+
+  const name = username;
+  const lower = raw.toLowerCase();
+  const now = Date.now();
+
+  // Same message chat + whisper dono se aa sakta hai; duplicate ignore.
+  const key = name + '|' + lower;
+  if (seenMessages.has(key) && now - seenMessages.get(key) < 2500) return;
+  seenMessages.set(key, now);
+  if (seenMessages.size > 300) {
+    for (const [k, t] of seenMessages) if (now - t > 60000) seenMessages.delete(k);
+  }
+
+  rememberChat(name, raw);
+
+  const isOwner = /^(ayaanxdeathh|ayaanwarrior0)$/i.test(name);
+
+  // Owner ka "stay 1 more hour" order: rotation postpone karo.
+  if (isOwner) {
+    const stay = parseStayOrder(lower);
+    if (stay) {
+      postponeRotation(stay.hours, name, isWhisper);
+      return;
+    }
+  }
+
+  // Testing/manual rotation: owner "bot change" / "rotate now".
+  if (isOwner && /\b(rotate now|bot change|change bot|naya bot)\b/.test(lower)) {
+    queueChat(`Theek hai ${name}, naya bot la raha hoon...`, isWhisper ? name : null);
+    setTimeout(() => rotateBot('owner-order'), 1500);
+    return;
+  }
+
+  // Sirf tab jawab do jab koi bot ko bulaye (naam/"bot") ya whisper kare.
+  if (!isAddressedToBot(lower, isWhisper)) return;
+
+  if (isSpam(name, now)) return;
+
+  const last = lastReplyAt.get(name) || 0;
+  if (now - last < CONFIG.chatCooldownMs) return;
+  lastReplyAt.set(name, now);
+
+  enqueueAI({ name, raw, lower, isWhisper, isOwner, at: now });
+}
+
+// cmd.txt se command uthao (game ke bahar se bot ko kaam dene ke liye).
+function startCommandFileWatcher() {
+  if (cmdFileTimer) { clearInterval(cmdFileTimer); cmdFileTimer = null; }
+  cmdFileTimer = setInterval(() => {
+    if (!bot || !bot.entity) return;
+    let raw = '';
+    try {
+      if (!fs.existsSync(CMD_FILE)) return;
+      raw = fs.readFileSync(CMD_FILE, 'utf8').trim();
+      fs.unlinkSync(CMD_FILE);
+    } catch (e) {
+      return;
+    }
+    if (!raw) return;
+
+    const lower = raw.toLowerCase();
+    const owner = 'AyaanXDeathh';
+    const job = { name: owner, raw, lower, isWhisper: false, isOwner: true, at: Date.now() };
+    log(`file command: ${clip(raw, 80)}`);
+
+    const rule = parseTask(lower);
+    if (rule) {
+      void executeAction(rule.action, rule.args, job);
+    } else if (GEMINI_KEY) {
+      // Rule se samajh na aaye to AI se poochho (natural language commands bhi chalenge).
+      log('file command: rule nahi mila, AI se poochh raha hoon');
+      enqueueAI(job);
+    } else {
+      log('file command: kuch samajh nahi aaya');
+      queueChat(`Command samajh nahi aaya: ${clip(raw, 40)}`);
+    }
+  }, 2000);
+}
+
+// Jis taraf bot dekh raha hai us taraf ka block tod ke rasta kholo.
+async function digAhead() {
+  if (!bot || !bot.entity) return false;
+  const p = bot.entity.position.floored();
+  const yaw = bot.entity.yaw || 0;
+  const dx = Math.round(-Math.sin(yaw));
+  const dz = Math.round(-Math.cos(yaw));
+  if (!dx && !dz) return false;
+  await equipBestTool('pickaxe');
+  let dug = false;
+  for (const dy of [0, 1]) {
+    const b = bot.blockAt(new Vec3(p.x + dx, p.y + dy, p.z + dz));
+    if (!b || b.boundingBox !== 'block' || !b.diggable) continue;
+    if (/bedrock|obsidian|water|lava/.test(b.name)) continue;
+    try {
+      await bot.dig(b);
+      dug = true;
+    } catch (e) {}
+  }
+  if (dug) log('movement: cleared block ahead');
+  return dug;
+}
+
+async function jumpFor(ms) {
+  try { bot.setControlState('jump', true); } catch (e) {}
+  await sleep(ms);
+  try { bot.setControlState('jump', false); } catch (e) {}
+}
+
+async function pressFor(dir, ms, jump) {
+  try {
+    if (jump) bot.setControlState('jump', true);
+    bot.setControlState(dir, true);
+    bot.setControlState('sprint', true);
+  } catch (e) {}
+  await sleep(ms);
+  try {
+    if (jump) bot.setControlState('jump', false);
+    bot.setControlState(dir, false);
+  } catch (e) {}
+}
+
+async function jumpForward(ms) {
+  await pressFor('forward', ms, true);
+}
+
+async function clearBlocksAt(pos, height) {
+  let dug = 0;
+  for (let dy = 0; dy < height; dy++) {
+    const b = bot.blockAt(pos.offset(0, dy, 0));
+    if (!b || b.boundingBox !== 'block' || !b.diggable) continue;
+    if (/bedrock|obsidian|lava|water/.test(b.name)) continue;
+
+    // Aas-paas lava ho to ye block na todo — warna lava nikal ke bot mar jata hai.
+    const nearLava = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].some(([ax, ay, az]) => {
+      const n = bot.blockAt(b.position.offset(ax, ay, az));
+      return !!n && /lava/.test(n.name);
+    });
+    if (nearLava) continue;
+
+    try {
+      await bot.dig(b, true);
+      dug++;
+    } catch (e) {}
+  }
+  return dug;
+}
+
+// Samne ki deewar me depth tak 3-high raasta kholo.
+async function clearFrontPocket(depth, height) {
+  if (!bot || !bot.entity) return 0;
+  const p = bot.entity.position.floored();
+  const yaw = bot.entity.yaw || 0;
+  let dx = Math.round(-Math.sin(yaw));
+  let dz = Math.round(-Math.cos(yaw));
+  if (!dx && !dz) { dx = 1; dz = 0; }
+  try { await equipBestTool('pickaxe'); } catch (e) {}
+  let dug = 0;
+  for (let d = 1; d <= depth; d++) {
+    dug += await clearBlocksAt(new Vec3(p.x + dx * d, p.y, p.z + dz * d), height);
+  }
+  return dug;
+}
+
+// Samne deewar/solid block hai?
+function frontBlocked() {
+  if (!bot || !bot.entity) return false;
+  const p = bot.entity.position.floored();
+  const yaw = bot.entity.yaw || 0;
+  const dx = Math.round(-Math.sin(yaw));
+  const dz = Math.round(-Math.cos(yaw));
+  if (!dx && !dz) return false;
+  const a = bot.blockAt(p.offset(dx, 0, dz));
+  const b = bot.blockAt(p.offset(dx, 1, dz));
+  return (a && a.boundingBox === 'block') || (b && b.boundingBox === 'block');
+}
+
+// Bagal me 1-2 block neeche khula ledge hai? Wahan target position do.
+function findDropTarget() {
+  if (!bot || !bot.entity) return null;
+  const p = bot.entity.position.floored();
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const feetN = bot.blockAt(p.offset(dx, 0, dz));
+    if (feetN && feetN.boundingBox === 'block') continue;
+    const belowN = bot.blockAt(p.offset(dx, -1, dz));
+    const below2 = bot.blockAt(p.offset(dx, -2, dz));
+    const open1 = !belowN || belowN.boundingBox !== 'block';
+    const open2 = !below2 || below2.boundingBox !== 'block';
+    if (open1 && open2) return new Vec3(p.x + dx + 0.5, p.y - 1, p.z + dz + 0.5);
+    if (open1) return new Vec3(p.x + dx + 0.5, p.y - 1, p.z + dz + 0.5);
+  }
+  return null;
+}
+
+// Pro movement assist: fast sprint, block se nikalo, atakne par jump/dig.
+async function proMovementTick() {
+  if (!bot || !bot.entity || !bot.entity.position) return;
+  if (proMovementTick.busy) return;
+  proMovementTick.busy = true;
+  try {
+    const p = bot.entity.position;
+    const here = p.floored();
+    const feet = bot.blockAt(here);
+    const head = bot.blockAt(here.offset(0, 1, 0));
+
+    // Bot sach me block ke andar hai? Sirf tab jab feet AUR head dono solid ho.
+    // (Pehle 0.9/1.7 probe har cheez "inside" maan leta tha aur bot khud ke niche hole khod ke gir jata tha.)
+    const insideSolid = feet && head && feet.boundingBox === 'block' && head.boundingBox === 'block';
+    const safeToDig = feet && feet.diggable && /^(stone|cobblestone|deepslate|dirt|grass_block|sand|gravel|netherrack|andesite|diorite|granite|tuff|calcite|coal_ore|iron_ore|copper_ore|deepslate_.*)$/.test(feet.name);
+    if (insideSolid && safeToDig) {
+      log(`movement: embedded in ${feet.name}, digging out`);
+      try {
+        await equipBestTool('pickaxe');
+        await bot.dig(feet);
+      } catch (e) {}
+      if (currentTask && /pvp|attack|grind-mobs/.test(currentTask.type)) void equipBestWeapon();
+      return;
+    }
+
+    const isDanger = (b) => !!b && /lava|fire|magma_block|cactus|sweet_berry_bush|powder_snow/.test(b.name);
+    if (isDanger(feet) || isDanger(head)) {
+      const bad = feet && isDanger(feet) ? feet.name : (head ? head.name : '?');
+      log(`movement: escaping ${bad}`);
+      const dirs = ['forward', 'left', 'right', 'back'];
+      const d = dirs[Math.floor(Math.random() * dirs.length)];
+      try {
+        bot.setControlState('jump', true);
+        bot.setControlState(d, true);
+      } catch (e) {}
+      await sleep(250);
+      try {
+        bot.setControlState('jump', false);
+        bot.setControlState(d, false);
+      } catch (e) {}
+      return;
+    }
+
+    // Paani me phansa hai? Pathfinder paani se nahi nikal pata — kinare ka block tod ke bahar jao.
+    const inWater = (feet && /water/.test(feet.name)) || (head && /water/.test(head.name));
+    if (inWater) {
+      const waterDirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      // Kinare par jo bhi solid block hai (feet ya head level) — dono tod ke rasta banao.
+      const out = waterDirs.find(([dx, dz]) => {
+        const atFeet = bot.blockAt(here.offset(dx, 0, dz));
+        const atHead = bot.blockAt(here.offset(dx, 1, dz));
+        const solidFeet = atFeet && atFeet.boundingBox === 'block' && atFeet.diggable;
+        const solidHead = atHead && atHead.boundingBox === 'block' && atHead.diggable;
+        return solidFeet || solidHead;
+      });
+      if (out) {
+        const [dx, dz] = out;
+        proMovementTick.waterTries = (proMovementTick.waterTries || 0) + 1;
+        const wall = bot.blockAt(here.offset(dx, 0, dz));
+        const headWall = bot.blockAt(here.offset(dx, 1, dz));
+        try { if (headWall && headWall.boundingBox === 'block' && headWall.diggable) await bot.dig(headWall); } catch (e) {}
+        try { if (wall && wall.boundingBox === 'block' && wall.diggable) await bot.dig(wall); } catch (e) {}
+
+        const target = new Vec3(here.x + dx + 0.5, here.y, here.z + dz + 0.5);
+        try { await bot.lookAt(target, true); } catch (e) {}
+        try {
+          bot.setControlState('jump', true);
+          bot.setControlState('forward', true);
+          bot.setControlState('sprint', true);
+        } catch (e) {}
+        await sleep(800);
+        try {
+          bot.setControlState('jump', false);
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+        } catch (e) {}
+
+        if (!proMovementTick.waterLogAt || Date.now() - proMovementTick.waterLogAt > 5000) {
+          proMovementTick.waterLogAt = Date.now();
+          log(`movement: paani se bahar nikal raha hoon (try ${proMovementTick.waterTries}, ${wall ? wall.name : '?'} hataya)`);
+        }
+        return;
+      }
+      if ((proMovementTick.waterTries = (proMovementTick.waterTries || 0) + 1) > 40) {
+        // Charo taraf paani hi paani — hilna bekaar, log me saaf likh do.
+        if (!proMovementTick.waterLogAt || Date.now() - proMovementTick.waterLogAt > 20000) {
+          proMovementTick.waterLogAt = Date.now();
+          log('movement: paani me phansa hoon, kinara nahi mil raha — "surface" ya /tp chahiye');
+        }
+        return;
+      }
+    }
+
+    const goal = bot.pathfinder ? bot.pathfinder.goal : null;
+    // Recovery sirf tab jab bot kuch kar raha ho (goal ya koi task) — idle bot ko chedna nahi.
+    const taskActive = !!(goal || woodBusy || grindMode || tunnelBusy || roomBusy || currentTask);
+
+    // Fast speed: sprint hamesha on.
+    try { if (!bot.controlState.sprint) bot.setControlState('sprint', true); } catch (e) {}
+
+    // Chopping/digging ke waqt bot jaan-boojh ke khada hota hai — usko stuck na samjho.
+    if (bot.targetDigBlock) {
+      moveSample = { key: '', at: 0, stuck: 0 };
+      return;
+    }
+    // Idle bot (koi goal/task nahi) ko recover mat karo — warna /spawn bhej dega.
+    if (!taskActive) {
+      moveSample = { key: '', at: 0, stuck: 0, stuckSince: 0 };
+      return;
+    }
+
+    // Stuck detection: kaunse block me khada hai + kitni der se hil nahi raha.
+    // (Pathfinder soch raha ho to bhi keys nahi dabti, isliye keys ka intezaar nahi.)
+    const now = Date.now();
+    const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+    if (moveSample.key !== key) {
+      moveSample = { key, at: now, stuck: 0, stuckSince: 0 };
+      return;
+    }
+    moveSample.stuck = moveSample.stuck || 0;
+    if (!moveSample.stuckSince) moveSample.stuckSince = now;
+    if (now - moveSample.at < 1800) return;
+    moveSample.at = now;
+    moveSample.stuck++;
+
+    // Ek 1x1 pillar ke upar khada hai? Pathfinder 5+ block drop refuse karta hai —
+    // isliye khud neeche utro. (Yahi wajah thi ki bot hilta hi nahi tha.)
+    const belowFeet = bot.blockAt(here.offset(0, -1, 0));
+    const neighboursEmpty = [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dz]) => {
+      const b = bot.blockAt(here.offset(dx, -1, dz));
+      return !b || b.boundingBox !== 'block';
+    });
+    if (belowFeet && belowFeet.boundingBox === 'block' && neighboursEmpty) {
+      log('movement: 1-block pillar pe hoon, neeche utar raha hoon');
+      try { bot.pathfinder.setGoal(null); } catch (e) {}
+      await pressFor('forward', 900, false);
+      await sleep(600);
+      return;
+    }
+
+    // Sar par block hai? Jump kaam nahi karega — pehle sar kholo.
+    const head2 = bot.blockAt(here.offset(0, 2, 0));
+    if (head2 && head2.boundingBox === 'block' && head2.diggable) {
+      log(`movement: sar par ${head2.name} hai, jump ke liye jagah bana raha hoon`);
+      await clearBlocksAt(here.offset(0, 1, 0), 2);
+    }
+
+    // Ladder: ledge se neeche utro -> deewar ho to jump -> side step -> deewar tod -> pocket -> /spawn.
+    // (Pehle ye seedha jump karta tha, isliye ledge pe khada bekaar uchhalta rehta tha.)
+    if (moveSample.stuck === 1) {
+      const drop = findDropTarget();
+      if (drop) {
+        log('movement: ledge hai, neeche utar raha hoon');
+        try { bot.pathfinder.setGoal(null); } catch (e) {}
+        await walkToward(drop, 900);
+        await sleep(500);
+        return;
+      }
+      if (frontBlocked()) {
+        log('movement: deewar hai, jump');
+        await jumpFor(220);
+        return;
+      }
+      const d = Math.random() < 0.5 ? 'left' : 'right';
+      await pressFor(d, 420, false);
+      return;
+    }
+    if (moveSample.stuck === 2) {
+      if (frontBlocked()) await jumpForward(480);
+      else await pressFor(Math.random() < 0.5 ? 'left' : 'right', 500, false);
+      return;
+    }
+    if (moveSample.stuck === 4) {
+      const dug = await clearFrontPocket(1, 3);
+      log(`movement: deewar thi, ${dug} block toda`);
+      await jumpForward(500);
+      return;
+    }
+    if (moveSample.stuck === 5) {
+      const dug = await clearFrontPocket(2, 3);
+      log(`movement: 2 block andar tak raasta khoda (${dug} blocks)`);
+      await jumpForward(600);
+      return;
+    }
+
+    moveSample.stuck = 0;
+    const stuckFor = now - moveSample.stuckSince;
+
+    // Bahut der se atka hua: goal clear karke server ke /spawn se nikal jao.
+    if (stuckFor > 20000) {
+      log(`movement: ${Math.round(stuckFor / 1000)}s se atka hoon — /spawn bhej raha hoon`);
+      try { bot.pathfinder.setGoal(null); } catch (e) {}
+      doCommand('spawn');
+      moveSample = { key: '', at: 0, stuck: 0, stuckSince: 0 };
+      await sleep(4000);
+      return;
+    }
+
+    log('movement: stuck, repathing');
+    try { bot.pathfinder.setGoal(goal); } catch (e) {}
+  } catch (e) {
+  } finally {
+    proMovementTick.busy = false;
+  }
+}
+
+function startActions() {
+  clearTimers();
+  lastTick = Date.now();
+
+  actionTimer = setInterval(() => {
+    if (!bot || !bot.entity) return;
+    try {
+      const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit'].includes(currentTask.type));
+
+      // Pathfinding ke waqt jump/look interfere karega, sirf arm swing.
+      if (busy) {
+        bot.swingArm('right');
+        return;
+      }
+
+      // Small anti-AFK actions: jump in place, swing arm, look around.
+      bot.setControlState('jump', true);
+      setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 250);
+      bot.swingArm('right');
+      const yaw = (bot.entity.yaw || 0) + (Math.random() - 0.5) * 0.8;
+      bot.look(yaw, bot.entity.pitch || 0, false).catch(() => {});
+      log('anti-afk action at', bot.entity.position ? bot.entity.position.toString() : '?');
+    } catch (e) {
+      log('action error:', e.message);
+    }
+  }, CONFIG.actionInterval);
+
+  // Pro survival loop: auto-armor, auto-eat, auto-defend.
+  combatTimer = setInterval(() => {
+    if (!bot || !bot.entity) return;
+    try {
+      if (Date.now() - lastArmorAt > 30000) {
+        lastArmorAt = Date.now();
+        void equipBestArmor();
+      }
+
+      if ((typeof bot.food === 'number' && bot.food <= 14) || (typeof bot.health === 'number' && bot.health <= 14)) {
+        if (Date.now() - lastEatAt > 6000) void tryEat();
+      }
+
+      // Task chal raha ho to bhi apni jaan bachao — warna kaam karte karte mar jata hai.
+      const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit'].includes(currentTask.type));
+      const lowHealth = typeof bot.health === 'number' && bot.health <= 16;
+      const nearThreat = lowHealth || !busy;
+      if (nearThreat && Date.now() - lastAutoDefendAt > 8000) {
+        const threat = bot.nearestEntity((e) =>
+          e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
+          e.position.distanceTo(bot.entity.position) <= 5
+        );
+        if (threat) {
+          lastAutoDefendAt = Date.now();
+          const id = threat.id;
+          log(`auto-defend: ${threat.name}`);
+          proFight(() => bot.entities[id], { maxMs: 12000, retreatHealth: 8 }).catch(() => {});
+        }
+      }
+    } catch (e) {
+      log('combat timer error:', e.message);
+    }
+  }, 1500);
+
+  // Pro movement assist timer.
+  moveTimer = setInterval(() => {
+    void proMovementTick();
+  }, 120);
+
+  watchdogTimer = setInterval(() => {
+    if (!bot || !bot.entity) return;
+    const silentFor = Date.now() - lastTick;
+    if (silentFor > CONFIG.watchdogTimeout) {
+      log(`watchdog: no server tick for ${Math.round(silentFor / 1000)}s, reconnecting`);
+      try { bot.quit('watchdog'); } catch (e) {}
+      setTimeout(() => {
+        if (!bot || !bot.entity) scheduleReconnect(5000, 'watchdog fallback');
+      }, 3000);
+    }
+  }, 30000);
+}
+
+function connect() {
+  if (connecting) return;
+  connecting = true;
+  log(`connecting to ${CONFIG.host}:${CONFIG.port} as ${CONFIG.username} ...`);
+
+  try {
+    bot = mineflayer.createBot({
+      host: CONFIG.host,
+      port: CONFIG.port,
+      username: CONFIG.username,
+      auth: CONFIG.auth,
+      version: CONFIG.version,
+    });
+  } catch (e) {
+    connecting = false;
+    log('createBot failed:', e.message);
+    scheduleReconnect(CONFIG.reconnectDelay, 'createBot failed');
+    return;
+  }
+
+  if (pathfinderLib) {
+    try {
+      bot.loadPlugin(pathfinderLib.pathfinder);
+    } catch (e) {
+      log('pathfinder load error:', e.message);
+    }
+  }
+
+  bot.on('login', () => log('logged in'));
+
+  bot.on('spawn', () => {
+    connecting = false;
+    rotating = false;
+    lastTick = Date.now();
+    loadBiomes();
+    recordBiome(true);
+    const dim = bot.game && bot.game.dimension ? bot.game.dimension : '?';
+    log('spawned at', bot.entity && bot.entity.position ? bot.entity.position.toString() : '?', 'dimension=' + dim);
+    setupPathfinder();
+    startActions();
+    startCommandFileWatcher();
+    scheduleRotation();
+    resumeGrind();
+    setTimeout(() => { void autoRescue(); }, 4000);
+  });
+
+  bot.on('chat', (username, message) => handleChat(username, message, false));
+  bot.on('whisper', (username, message) => handleChat(username, message, true));
+
+  bot.on('goal_reached', () => {
+    if (currentTask) log(`task ${currentTask.type} goal reached`);
+    currentTask = null;
+  });
+
+  bot.on('path_update', (r) => {
+    if (r && r.status === 'noPath') {
+      log('pathfinder: no path found');
+      currentTask = null;
+    }
+  });
+
+  // Track server ticks to detect zombie connections.
+  bot.on('physicsTick', () => { lastTick = Date.now(); });
+
+  bot.on('death', () => {
+    const pos = bot && bot.entity ? bot.entity.position.toString() : '?';
+    log(`died; respawning (at ${pos}, hp ${bot && bot.health}, food ${bot && bot.food})`);
+    if (bot && bot.entity) {
+      const here = bot.entity.position.floored();
+      const around = [];
+      for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [0, -2, 0]]) {
+        const b = bot.blockAt(here.offset(dx, dy, dz));
+        if (b && b.name !== 'air') around.push(b.name);
+      }
+      log(`death context: around=[${around.join(', ')}] velocity=${bot.entity.velocity ? bot.entity.velocity.toString() : '?'}`);
+    }
+    fightToken++;
+    woodGen++;
+    woodBusy = false;
+    currentTask = null;
+    queueChat('Main mar gaya, respawn ho raha hoon...');
+    try { bot.respawn(); } catch (e) { log('respawn error:', e.message); }
+    // Spawn point par hi dobara mar na jaye — thoda dur hat jao.
+    setTimeout(() => {
+      if (!bot || !bot.entity) return;
+      log('post-respawn: moving away from spawn point');
+      wanderRandom(12).catch(() => {});
+    }, 4000);
+  });
+
+  bot.on('kicked', (reason) => {
+    log('kicked:', typeof reason === 'string' ? reason : JSON.stringify(reason));
+  });
+
+  bot.on('error', (err) => {
+    const msg = err && err.message ? err.message : String(err);
+    log('error:', msg);
+    const offline = /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|socket closed/i.test(msg);
+    if (!bot || !bot.entity) {
+      connecting = false;
+      clearTimers();
+      scheduleReconnect(offline ? CONFIG.offlineRetryDelay : CONFIG.reconnectDelay, 'connection error');
+    }
+  });
+
+  bot.on('end', (reason) => {
+    log('disconnected:', reason || 'unknown');
+    const wasRotating = rotating;
+    connecting = false;
+    rotating = false;
+    clearTimers();
+    clearRotationTimer();
+    clearGrindTimer();
+    grindBusy = false;
+    woodGen++;
+    woodBusy = false;
+    bot = null;
+    pathfinderReady = false;
+    currentTask = null;
+
+    if (wasRotating && reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    scheduleReconnect(
+      wasRotating ? CONFIG.rotationReconnectDelay : CONFIG.reconnectDelay,
+      wasRotating ? 'rotation' : 'disconnected'
+    );
+  });
+}
+
+process.on('uncaughtException', (e) => log('uncaughtException:', e && e.stack ? e.stack : e));
+process.on('unhandledRejection', (e) => log('unhandledRejection:', e && e.stack ? e.stack : e));
+process.on('SIGINT', () => { log('SIGINT, shutting down'); try { if (bot) bot.quit('shutdown'); } catch (e) {} process.exit(0); });
+process.on('SIGTERM', () => { log('SIGTERM, shutting down'); try { if (bot) bot.quit('shutdown'); } catch (e) {} process.exit(0); });
+
+try {
+  pathfinderLib = require('mineflayer-pathfinder');
+} catch (e) {
+  log('pathfinder module missing:', e.message);
+}
+
+// Ek hi instance chale — do bot same naam se Aternos kick karta hai.
+function acquireLock() {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', (e) => {
+      if (e && e.code === 'EADDRINUSE') {
+        log('another afk.js instance already running — exiting');
+        process.exit(0);
+      }
+      resolve(); // koi doosri error ho to bhi bot chalne do
+    });
+    srv.listen(33917, '127.0.0.1', () => {
+      srv.unref();
+      resolve();
+    });
+  });
+}
+
+(async () => {
+  await acquireLock();
+  loadState();
+  GEMINI_KEY = loadGeminiKey();
+
+  log('=== Aternos AFK keeper starting ===');
+  log(`bot=${CONFIG.username} ai=${GEMINI_KEY ? `gemini(${CONFIG.geminiModels.join(' -> ')})` : 'rule-based only'} rotation=${Math.round(CONFIG.rotationIntervalMs / 60000)}m`);
+  if (!GEMINI_KEY) log('ai: gemini key nahi mili — bot sirf rule-based reply dega');
+  connect();
+})();
