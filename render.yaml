@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: ayaanxbot
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: MC_HOST
+        value: LoLSmpReunited.aternos.me
+      - key: MC_PORT
+        value: "24464"
+      - key: MC_AUTH
+        value: offline
+      - key: MC_VERSION
+        value: "1.21.11"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PANEL_PASSWORD
+        sync: false
