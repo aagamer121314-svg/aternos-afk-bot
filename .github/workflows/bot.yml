@@ -1,0 +1,85 @@
+name: afk-bot
+
+# 24/7 Aternos AFK bot on GitHub Actions (public repo = free minutes).
+# Har job max 6h chalti hai; 4 jobs chain me ~22h40m cover karte hain.
+# Cron 6h pe naya run queue karta hai; concurrency purane run ke baad naya start karta hai.
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: 'Bot kitne minute chale (test ke liye 3)'
+        required: false
+        default: '340'
+      bot_names:
+        description: 'Test ke liye comma-separated names (khali = default)'
+        required: false
+        default: ''
+
+concurrency:
+  group: afk-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  bot:
+    timeout-minutes: 355
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        slot: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Latest main (state sync)
+        run: |
+          git fetch origin main
+          git reset --hard origin/main
+
+      - name: Node setup
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install deps
+        run: npm ci --omit=dev
+
+      - name: Run bot
+        env:
+          MC_HOST: LoLSmpReunited.aternos.me
+          MC_PORT: '24464'
+          MC_AUTH: offline
+          MC_VERSION: '1.21.11'
+          BOT_NAMES: ${{ github.event.inputs.bot_names || 'AyaanXBot1,AyaanXBot2,AyaanXBot3,AyaanXBot4' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MAX_RUNTIME_MIN: ${{ github.event.inputs.max_minutes || '340' }}
+        run: node afk.js
+
+      - name: Save bot state
+        if: always()
+        run: |
+          git config user.name "AyaanXBot"
+          git config user.email "bot@users.noreply.github.com"
+          for f in state.json biomes.json; do
+            if [ -f "$f" ]; then git add -f "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No state change"
+            exit 0
+          fi
+          git commit -m "bot state $(date -u +%FT%TZ)"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 5
+            git fetch origin main
+            git rebase origin/main || true
+          done
+          echo "state push failed (non-fatal)"
