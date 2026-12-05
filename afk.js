@@ -25,6 +25,8 @@ const CONFIG = {
   offlineRetryDelay: 30000,
   actionInterval: 45000,
   watchdogTimeout: 120000,
+  // Cloud runner (GitHub Actions) 6h job limit se pehle clean exit ke liye.
+  maxRuntimeMin: 0,
 
   // 4 bots: AyaanXBot1..4, har 3 ghante naam rotate hota hai aur bot naye naam se reconnect karta hai.
   botCount: 4,
@@ -50,6 +52,7 @@ if (process.env.MC_HOST) CONFIG.host = process.env.MC_HOST.trim();
 if (process.env.MC_PORT) CONFIG.port = Number(process.env.MC_PORT) || CONFIG.port;
 if (process.env.MC_AUTH) CONFIG.auth = process.env.MC_AUTH.trim();
 if (process.env.MC_VERSION) CONFIG.version = process.env.MC_VERSION.trim();
+if (process.env.MAX_RUNTIME_MIN) CONFIG.maxRuntimeMin = Number(process.env.MAX_RUNTIME_MIN) || 0;
 if (process.env.BOT_NAMES) {
   const names = process.env.BOT_NAMES.split(',').map((s) => s.trim()).filter(isValidBotName);
   if (names.length) CONFIG.botNames = names;
@@ -3676,4 +3679,15 @@ function acquireLock() {
   log(`bot=${CONFIG.username} ai=${GEMINI_KEY ? `gemini(${CONFIG.geminiModels.join(' -> ')})` : 'rule-based only'} rotation=${Math.round(CONFIG.rotationIntervalMs / 60000)}m`);
   if (!GEMINI_KEY) log('ai: gemini key nahi mili — bot sirf rule-based reply dega');
   connect();
+
+  // GitHub Actions job limit se pehle clean exit (naya job turant reconnect karega).
+  if (CONFIG.maxRuntimeMin > 0) {
+    const ms = Math.max(0.05, CONFIG.maxRuntimeMin) * 60 * 1000;
+    log(`runtime limit: ${CONFIG.maxRuntimeMin} min, phir clean shutdown`);
+    setTimeout(() => {
+      log('runtime limit reached — clean shutdown');
+      try { if (bot) bot.quit('runtime-limit'); } catch (e) {}
+      setTimeout(() => process.exit(0), 4000);
+    }, ms);
+  }
 })();
