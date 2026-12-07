@@ -14,6 +14,15 @@ const STATE_FILE = path.join(DIR, 'state.json');
 const CMD_FILE = path.join(DIR, 'cmd.txt');
 // Bot jahan jahan ghuma, wahan ke biome + coords yahan yaad rakhega.
 const BIOMES_FILE = path.join(DIR, 'biomes.json');
+// Bot jo tree dekhe uske coords yaad rakhe, aur world seed bhi save rahe.
+const TREES_FILE = path.join(DIR, 'trees.json');
+const SEED_FILE = path.join(DIR, 'seed.txt');
+// Bot jo village/dungeon/portal jaisi jagah dekhe, unke coords yaad rakhega.
+const LANDMARKS_FILE = path.join(DIR, 'landmarks.json');
+// Server ka world seed — offline calculation (slime chunks) ke liye.
+const DEFAULT_SEED = '-5930708049228607585';
+// Dedicated AFK bot: ek jagah shift (crouch) karke aage-peeche chalta rehta hai, 24/7.
+const XP_FARMER = { name: 'XpFarmer', x: 703.697, y: 19, z: 1717.49 };
 
 const CONFIG = {
   host: 'LoLSmpReunited.aternos.me',
@@ -27,6 +36,13 @@ const CONFIG = {
   watchdogTimeout: 120000,
   // Cloud runner (GitHub Actions) 6h job limit se pehle clean exit ke liye.
   maxRuntimeMin: 0,
+
+  // Pro survival + auto kaam (server khali ho to khud grind/mine kare).
+  autoMode: true,
+  // Join par server starter kit deta hai (stone tools). Agar permission ho to ye kit bhi try karega.
+  botKit: 'bot',
+  // Gear kho jaye to same naam se reconnect karke fresh starter kit lena (server join par deta hai).
+  regearOnDeath: true,
 
   // 4 bots: AyaanXBot1..4, har 3 ghante naam rotate hota hai aur bot naye naam se reconnect karta hai.
   botCount: 4,
@@ -53,6 +69,9 @@ if (process.env.MC_PORT) CONFIG.port = Number(process.env.MC_PORT) || CONFIG.por
 if (process.env.MC_AUTH) CONFIG.auth = process.env.MC_AUTH.trim();
 if (process.env.MC_VERSION) CONFIG.version = process.env.MC_VERSION.trim();
 if (process.env.MAX_RUNTIME_MIN) CONFIG.maxRuntimeMin = Number(process.env.MAX_RUNTIME_MIN) || 0;
+if (process.env.AUTO_MODE === '0' || process.env.AUTO_MODE === 'false') CONFIG.autoMode = false;
+if (process.env.BOT_KIT) CONFIG.botKit = process.env.BOT_KIT.trim();
+if (process.env.REGEAR_ON_DEATH === '0') CONFIG.regearOnDeath = false;
 if (process.env.BOT_NAMES) {
   const names = process.env.BOT_NAMES.split(',').map((s) => s.trim()).filter(isValidBotName);
   if (names.length) CONFIG.botNames = names;
@@ -94,11 +113,13 @@ let grindRadius = 24;
 let grindTimer = null;
 let grindBusy = false;
 let grindGen = 0;
+let grindAuto = false;
 const grindBlacklist = new Map();
 const grindStats = { kills: 0, mined: 0, harvested: 0, dug: 0 };
 let moveTimer = null;
 let cmdFileTimer = null;
 let moveSample = { key: '', at: 0, stuck: 0 };
+let airSince = 0;
 const treeBlacklist = new Map();
 
 function isTreeBlacklisted(pos) {
@@ -127,6 +148,36 @@ let exploreBusy = false;
 let exploreGen = 0;
 let biomes = {};
 let biomesLoaded = false;
+let trees = {};
+let treesLoaded = false;
+let lastTreeScanAt = 0;
+let xpFarmerOn = false;
+let xpFarmerGen = 0;
+
+// Pro survival state
+let worldSeed = '';
+let landmarks = {};
+let landmarksLoaded = false;
+let lastLandmarkScanAt = 0;
+let deathHistory = [];
+let gearBusy = false;
+let gearGen = 0;
+let gearRejoinCount = 0;
+let regearPending = false;
+let regearTriedAt = 0;
+let lastGearAttemptAt = 0;
+let fightActive = false;
+let lastFleeAt = 0;
+let lastFoodHuntAt = 0;
+let lastHomeSafeAt = 0;
+let autoWorkTimer = null;
+let autoWorkKind = null;
+let autoWorkUntil = 0;
+let lastAutoWorkAt = 0;
+let autoWorkCooldownUntil = 0;
+let lastBridgeAt = 0;
+let lastVoidWarpAt = 0;
+let spawnGraceUntil = 0;
 
 let combatTimer = null;
 let fightToken = 0;
@@ -180,9 +231,11 @@ function loadState() {
 
   if (s && typeof s === 'object') {
     if (Number.isFinite(s.rotationDueAt)) savedRotationDueAt = s.rotationDueAt;
+    if (s.xpFarmer === true) xpFarmerOn = true;
     if (s.grind && ['mobs', 'mine', 'farm'].includes(s.grind.mode)) {
       grindMode = s.grind.mode;
       grindRadius = Number(s.grind.radius) || 24;
+      grindAuto = !!s.grind.auto;
       if ([s.grind.x, s.grind.y, s.grind.z].every(Number.isFinite)) {
         grindAnchor = new Vec3(s.grind.x, s.grind.y, s.grind.z);
       }
@@ -200,6 +253,8 @@ function loadState() {
     CONFIG.username = CONFIG.botNames[0];
   }
 
+  // Xp farmer mode on hai to usi naam se connect hoga.
+  if (xpFarmerOn) CONFIG.username = XP_FARMER.name;
   rotationIndex = Math.max(0, CONFIG.botNames.indexOf(CONFIG.username));
   if (namesChanged) {
     log(`bot names fixed: ${CONFIG.botNames.join(', ')}`);
@@ -212,6 +267,7 @@ function saveState() {
     fs.writeFileSync(STATE_FILE, JSON.stringify({
       username: CONFIG.username,
       botNames: CONFIG.botNames,
+      xpFarmer: xpFarmerOn,
       rotationDueAt: rotationDueAt || savedRotationDueAt || 0,
       grind: grindMode ? {
         mode: grindMode,
@@ -219,6 +275,7 @@ function saveState() {
         y: grindAnchor ? grindAnchor.y : null,
         z: grindAnchor ? grindAnchor.z : null,
         radius: grindRadius,
+        auto: grindAuto,
       } : null,
     }, null, 2));
   } catch (e) {
@@ -245,6 +302,7 @@ function clearTimers() {
   if (combatTimer) { clearInterval(combatTimer); combatTimer = null; }
   if (moveTimer) { clearInterval(moveTimer); moveTimer = null; }
   if (cmdFileTimer) { clearInterval(cmdFileTimer); cmdFileTimer = null; }
+  if (autoWorkTimer) { clearInterval(autoWorkTimer); autoWorkTimer = null; }
 }
 
 function clearRotationTimer() {
@@ -332,6 +390,24 @@ function makeReply(name, m) {
     return currentTask
       ? `Abhi ${currentTask.type} kar raha hoon ${name}.`
       : `Main yahin AFK hoon ${name}, server online hai.`;
+  }
+  if (/gear|hathiyar|\bkit\b/.test(m)) {
+    return `Gear check kar raha hoon ${name} — weapon, pickaxe aur armor sambhalta hoon.`;
+  }
+  if (/slime/.test(m)) {
+    return `Seed se nearest slime chunk nikal raha hoon ${name}, ek second.`;
+  }
+  if (/landmark|village|dungeon|jagah yaad/.test(m)) {
+    return `Jo village/dungeon/portal yaad hain, unke coords bata raha hoon ${name}.`;
+  }
+  if (/kahan|where|location|coords/.test(m)) {
+    return `Apni location aur biome bata raha hoon ${name}.`;
+  }
+  if (/\bauto\b/.test(m)) {
+    return `Auto mode ${CONFIG.autoMode ? 'on hai' : 'off hai'} ${name} — server khali ho to khud grind/mine karta hoon.`;
+  }
+  if (/safe|chhup|bachao|shelter/.test(m)) {
+    return `Theek hai ${name}, safe jagah/ghar ja raha hoon.`;
   }
   if (/noob|faltu|bekar|useless|bakwas|nub|bot hai kya/.test(m)) {
     return pickReply([
@@ -599,6 +675,16 @@ Allowed actions:
 - surface: get out of a cave/hole back up to the surface
 - explore: walk around to discover new biomes, args {"minutes":5}
 - biomes: list biomes already discovered with coordinates
+- trees: list remembered tree coordinates
+- seed: save/read the world seed, args {"value":"-5930708049228607585"}
+- slime: nearest slime chunk coordinates (seed se offline calculate)
+- landmarks: list remembered villages/dungeons/portals with coordinates
+- where: current biome + coordinates + nearest landmark
+- gear: check weapon/pickaxe/armor, aur missing ho to khud recover karo
+- auto: server khali hone par khud grind/mine on/off, args {"on":true}
+- safehome: ghar/homes par safe jao (spawn camp ya low HP me)
+- xpfarmer: dedicated AFK bot XpFarmer ko 703,19,1717 pe shift (crouch) karke kabhi aage kabhi peeche chalata rehta hai 24/7
+- xpfarmerstop: xp farmer band karke normal bot pe wapas
 - stay: postpone the 3-hour bot rotation, args {"hours":1}
 
 Rules:
@@ -613,7 +699,10 @@ Rules:
 - "tree tod", "wood la", "lakdi lao", "chop" => wood. If no axe, craft one; if the player drops an axe, pick it up and use it.
 - "mine 3x3", "tunnel" => tunnel. "boxmine", "mine room 5", "kamra khodo" => roommine. "mine fast" => grind mine.
 - "chest me rakho", "deposit" => deposit. "status" => status. "inventory", "bag" => inventory.
+- "gear", "kit", "hathiyar" => gear. "slime" => slime. "kahan hai", "location" => where.
+- "auto off" => auto with on false. "safe ho jao", "chhup jao", "bachao" => safehome.
 - "stay 1 more hour", "1 ghanta ruko" => stay with hours.
+- Agar koi player spawn par baar-baar maar raha ho, ya mob creeper/warden paas ho, to fight mat karo — safehome/flee choose karo.
 - Only choose mine/drop/goto/attack if the player clearly asks.
 - Do not invent coordinates or players.
 - Keep reply under 150 characters. Agar task possible nahi hai (player dikh nahi raha, item nahi hai) to reply me saaf bata do.
@@ -654,6 +743,7 @@ function buildUserPrompt(job) {
     `Health: ${health}/20, Food: ${food}/20, Holding: ${held}`,
     `Players online: ${players.length ? players.join(', ') : 'none'}`,
     `Hostile mobs within 16 blocks: ${hazards}`,
+    `Gear: ${bestWeapon() ? bestWeapon().name : 'none'}, pickaxe: ${findPickaxe() ? 'yes' : 'no'}, seed: ${worldSeed || DEFAULT_SEED}, time: ${isNight() ? 'night' : 'day'}`,
     `Current task: ${task}`,
     `Grind: ${grindStr}`,
     `Inventory: ${inventory}`,
@@ -744,7 +834,8 @@ async function askGemini(job) {
 const ACTIONS = new Set([
   'none', 'come', 'follow', 'stop', 'jump', 'say', 'goto', 'mine',
   'collect', 'drop', 'guard', 'home', 'spawn', 'sethome', 'eat', 'attack', 'pvp', 'stay', 'grind', 'wood',
-  'tunnel', 'roommine', 'deposit', 'status', 'inventory', 'surface', 'debug', 'explore', 'biomes',
+  'tunnel', 'roommine', 'deposit', 'status', 'inventory', 'surface', 'debug', 'explore', 'biomes', 'trees', 'seed', 'xpfarmer', 'xpfarmerstop',
+  'gear', 'slime', 'landmarks', 'where', 'auto', 'safehome',
 ]);
 
 function normalizeAction(action) {
@@ -787,9 +878,32 @@ function parseTask(lower) {
   if (/\b(debug|dump|diagnose)\b/.test(lower)) {
     return { action: 'debug', args: {} };
   }
-  if (/\b(explore|discover|ghoom|ghum|biome (?:dhoond|dhund|explore)|naye biome)\b/.test(lower)) {
-    const m = lower.match(/(\d+)\s*(?:min|minute|mins)/);
+  if (/\b(explore|discover|scan|ghoom|ghum|biome (?:dhoond|dhund|explore)|naye biome)\b/.test(lower)) {
+    const m = lower.match(/(\d+)\s*(?:min|minute|mins)?/);
     return { action: 'explore', args: m ? { minutes: +m[1] } : {} };
+  }
+  if (/\bxp\s*farmer\b|\bxpfarmer\b/.test(lower)) {
+    if (/\b(stop|off|band|bnd|rok)\b/.test(lower)) return { action: 'xpfarmerstop', args: {} };
+    return { action: 'xpfarmer', args: {} };
+  }
+  if (/\bseed\b/.test(lower)) {
+    const m = lower.match(/(-?\d{4,})/);
+    return { action: 'seed', args: m ? { value: m[1] } : {} };
+  }
+  if (/\bslime\b/.test(lower)) {
+    return { action: 'slime', args: {} };
+  }
+  if (/\b(landmarks?|jagah yaad|yaad jagah)\b/.test(lower)) {
+    return { action: 'landmarks', args: {} };
+  }
+  if (/\b(where|kahan (?:ho|hai|par)|location|coords?)\b/.test(lower)) {
+    return { action: 'where', args: {} };
+  }
+  if (/\b(gear|hathiyar|weapon|kit)\b/.test(lower) && !/\b(kitne|kitna)\b/.test(lower)) {
+    return { action: 'gear', args: {} };
+  }
+  if (/\btrees?\b/.test(lower)) {
+    return { action: 'trees', args: {} };
   }
   if (/\bbiomes?\b/.test(lower)) {
     return { action: 'biomes', args: {} };
@@ -828,6 +942,13 @@ function parseTask(lower) {
   }
   if (/^\s*farm\b/.test(lower)) {
     return { action: 'grind', args: { mode: 'farm' } };
+  }
+  if (/\bauto\b/.test(lower)) {
+    const on = !/\b(off|band|stop|mat|no|nahi)\b/.test(lower);
+    return { action: 'auto', args: { on } };
+  }
+  if (/\b(safe|shelter|chhup|bachao|ghar jao|home jao|safe jao)\b/.test(lower)) {
+    return { action: 'safehome', args: {} };
   }
   if (/\b(stop|ruko|ruk jao|band karo|chup|stay here)\b/.test(lower)) {
     return { action: 'stop', args: {} };
@@ -935,6 +1056,7 @@ function doStop(stopGrindToo) {
   try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
   try { bot.clearControlStates(); } catch (e) {}
   currentTask = null;
+  stopAutoWork('owner stop');
   if (stopGrindToo) {
     if (grindMode) stopGrind();
     if (woodBusy) stopWood();
@@ -1305,7 +1427,10 @@ async function gotoGoal(goal, timeoutMs = 10000) {
     await run();
     return true;
   } catch (e) {
-    if (!/timeout|no path/i.test(String(e && e.message))) throw e;
+    const emsg = String(e && e.message);
+    // Recovery ladder apna goal lagata hai — usse aaya abort error nahi, bas move ruk jata hai.
+    if (/goal (was )?changed/i.test(emsg)) return false;
+    if (!/timeout|no path/i.test(emsg)) throw e;
     log(`goto failed (${e.message}), repath try 2`);
     try { bot.pathfinder.setGoal(null); } catch (err) {}
     // Pehle sirf thoda aage-peeche hilo — khodna nahi, warna surface par hole me gir jata hai.
@@ -1324,7 +1449,7 @@ async function gotoGoal(goal, timeoutMs = 10000) {
   }
 }
 
-async function collectNearbyItems(maxDist = 8) {
+async function collectNearbyItems(maxDist = 8, fast = false) {
   if (!bot || !bot.entity || !pathfinderReady) return;
   const { goals } = pathfinderLib;
   for (let i = 0; i < 4; i++) {
@@ -1334,10 +1459,15 @@ async function collectNearbyItems(maxDist = 8) {
       .filter((e) => e.position.distanceTo(bot.entity.position) <= maxDist)
       .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
     if (!item) break;
+    const dist = item.position.distanceTo(bot.entity.position);
     try {
-      // Paas ka item seedha chal ke uthao, door wala path se.
-      if (item.position.distanceTo(bot.entity.position) < 3) {
-        await walkToward(item.position, 900);
+      // Fast mode: sirf seedha chal ke uthao, pathfinder timeout me na phanso.
+      if (fast && dist > 4.5) {
+        log(`collect: item ${Math.round(dist)}b door hai, skip (fast mode)`);
+        continue;
+      }
+      if (dist < 3 || fast) {
+        await walkToward(item.position, fast ? 1200 : 900);
       } else {
         await gotoGoal(new goals.GoalNear(item.position.x, item.position.y, item.position.z, 0.5), 6000);
       }
@@ -1433,6 +1563,247 @@ async function equipBestTool(kind) {
   try { await bot.equip(tools[0], 'hand'); return tools[0]; } catch (e) { return null; }
 }
 
+function findPickaxe() {
+  if (!bot) return null;
+  return bot.inventory.items().find((i) => /_pickaxe$/.test(i.name)) || null;
+}
+
+async function equipOffhand() {
+  if (!bot) return;
+  const items = bot.inventory.items();
+  const item = items.find((i) => i.name === 'totem_of_undying')
+    || items.find((i) => i.name === 'shield');
+  if (!item) return;
+  try {
+    const cur = bot.inventory.slots[45];
+    if (cur && cur.type === item.type) return;
+    await bot.equip(item, 'off-hand');
+  } catch (e) {}
+}
+
+function inventoryEmptyish() {
+  if (!bot) return false;
+  const items = bot.inventory.items();
+  const total = items.reduce((n, i) => n + i.count, 0);
+  return total <= 4 && !bestWeapon() && !findPickaxe();
+}
+
+// Server join par stone tools deta hai. Agar gear kho gaya to same naam se ek chhota
+// reconnect karke fresh kit le lo — ye maut ke baad sabse reliable recovery hai.
+async function ensureGear(manual = false, opts = {}) {
+  if (!bot || !bot.entity) return false;
+  if (gearBusy) return false;
+  if (bestWeapon() && findPickaxe()) {
+    await equipBestWeapon();
+    await equipBestArmor();
+    await equipOffhand();
+    gearRejoinCount = 0;
+    lastGearAttemptAt = 0;
+    return true;
+  }
+
+  // Auto gear recovery ko har 2 minute se zyada baar mat chalao — warna bot kaam nahi karega.
+  if (!manual && Date.now() - lastGearAttemptAt < 120000) return false;
+  lastGearAttemptAt = Date.now();
+
+  gearBusy = true;
+  const gen = ++gearGen;
+  const tag = manual ? ' (manual)' : '';
+  try {
+    log(`gear: missing weapon/tool${tag}, recovery start`);
+    // 1. Kit commands — agar server permission de to best.
+    const kits = [CONFIG.botKit, 'tools', 'starter'].filter(Boolean);
+    for (const kit of kits) {
+      if (gen !== gearGen || !bot || !bot.entity) return false;
+      try { bot.chat(`/kit ${kit}`); } catch (e) {}
+      await sleep(1300);
+      if (bestWeapon() && findPickaxe()) break;
+    }
+    if (bestWeapon() && findPickaxe()) {
+      await equipBestWeapon();
+      await equipBestArmor();
+      await equipOffhand();
+      gearRejoinCount = 0;
+      log('gear: kit mil gaya, ready');
+      return true;
+    }
+
+    // 2. Ghar/paas ke chest me spare gear ho to nikaal lo (reconnect se kit dobara nahi milti).
+    if (await tryChestGear(gen)) {
+      await equipBestWeapon();
+      await equipBestArmor();
+      await equipOffhand();
+      gearRejoinCount = 0;
+      log('gear: chest se gear mil gaya');
+      return true;
+    }
+
+    // 3. Fallback: khud wooden tools banao.
+    const crafted = await craftStarterGear(gen);
+    if (crafted) {
+      await equipBestWeapon();
+      await equipBestArmor();
+      await equipOffhand();
+    }
+    log(`gear: recovery ${crafted ? 'crafted' : 'failed'}`);
+    return crafted;
+  } catch (e) {
+    log('gear error:', e && e.message ? e.message : e);
+    return false;
+  } finally {
+    gearBusy = false;
+  }
+}
+
+// Paas ke chest/barrel se spare gear, khana aur blocks nikaalo.
+async function tryChestGear(gen) {
+  if (!bot || !bot.entity || !ensurePathfinder()) return false;
+  try {
+    const chestBlock = bot.findBlock({
+      matching: (b) => b && /^(chest|trapped_chest|barrel)$/.test(b.name),
+      maxDistance: 24,
+    });
+    if (!chestBlock) return false;
+    log(`gear: chest mila ${chestBlock.name} @ ${chestBlock.position}`);
+    if (bot.entity.position.distanceTo(chestBlock.position) > 3.5) {
+      await gotoGoal(new pathfinderLib.goals.GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 2), 12000);
+    }
+    if (gen !== gearGen || !bot || !bot.entity) return false;
+    if (bot.entity.position.distanceTo(chestBlock.position) > 4.5) return false;
+    const chest = await bot.openContainer(chestBlock);
+    const wanted = /(_sword|_pickaxe|_axe|_shovel|_helmet|_chestplate|_leggings|_boots|bread|cooked_|apple|carrot|baked_potato|torch|dirt|cobblestone)$/;
+    let moved = 0;
+    for (const item of chest.containerItems()) {
+      if (!wanted.test(item.name)) continue;
+      try {
+        await chest.withdraw(item.type, null, item.count);
+        moved += item.count;
+      } catch (e) {}
+    }
+    try { chest.close(); } catch (e) {}
+    log(`gear: chest se ${moved} items liye`);
+    return !!(bestWeapon() || findPickaxe());
+  } catch (e) {
+    log('gear chest error:', e && e.message ? e.message : e);
+    return false;
+  }
+}
+
+// Inventory ke saare logs ko planks me badlo.
+async function convertLogsToPlanks(gen) {
+  if (!bot) return 0;
+  const mcData = require('minecraft-data')(bot.version);
+  const logs = countLogs();
+  for (let i = 0; i < logs; i++) {
+    if (gen !== undefined && gen !== gearGen) break;
+    const log = bot.inventory.items().find((it) => isTreeLogName(it.name));
+    if (!log) break;
+    const plankName = log.name.replace(/(_log|_wood|_stem)$/, '_planks');
+    const plankItem = mcData.itemsByName[plankName];
+    if (!plankItem) break;
+    const recipes = bot.recipesFor(plankItem.id, null, 1, null);
+    if (!await craftFirst(recipes, 1, null)) break;
+  }
+  return countPlanks();
+}
+
+// Zero se basic wooden gear — sirf emergency fallback.
+async function craftStarterGear(gen) {
+  if (!bot || !bot.entity) return false;
+  try {
+    const mcData = require('minecraft-data')(bot.version);
+    await convertLogsToPlanks(gen);
+    let tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 48 });
+    // Table hai to 7 planks (sticks + pickaxe + sword), warna 11 (table bhi banana hai).
+    const needPlanks = tableBlock ? 7 : 11;
+    log(`gear craft: start planks=${countPlanks()} logs=${countLogs()} table=${tableBlock ? 'yes' : 'no'}`);
+
+    let guard = 0;
+    while (countLogs() * 4 + countPlanks() < needPlanks && guard++ < 10) {
+      if (gen !== gearGen || !bot || !bot.entity) return false;
+      const pos = findNearestTreeLog(48);
+      if (!pos) {
+        // Ghar par ped nahi? Spawn/village me try karo, warna thoda door explore.
+        if (guard === 4) { log('gear: ped nahi mila, /spawn try kar raha hoon'); doCommand('spawn'); await sleep(4500); }
+        else await wanderRandom(16);
+        continue;
+      }
+      await chopLogAt(pos);
+      await collectNearbyItems(8, true);
+      // Tree ke base par seedha chal ke drops uthane ki koshish.
+      try { await walkToward(pos, 1200); } catch (e) {}
+      await collectNearbyItems(6, true);
+    }
+
+    await convertLogsToPlanks(gen);
+    if (countPlanks() < 2 && countSticks() < 1) {
+      log(`gear: wood kam hai (planks=${countPlanks()}, logs=${countLogs()}), craft cancel`);
+      return false;
+    }
+
+    // Sticks pehle (2 planks), phir table (4 planks), phir tools.
+    const stickItem = mcData.itemsByName.stick;
+    log(`gear craft: sticks start, planks=${countPlanks()} sticks=${countSticks()}`);
+    const sticksOk = await craftAndVerify('stick', stickItem.id, null, gen, 4);
+    log(`gear craft: sticks ${sticksOk ? 'ok' : 'failed'}, inv=${invSummary()}`);
+
+    // Pehle paas me pehle se bani crafting table dhundo (village/base me milti hai).
+    if (tableBlock && bot.entity.position.distanceTo(tableBlock.position) > 3.5) {
+      try {
+        await gotoGoal(new pathfinderLib.goals.GoalNear(tableBlock.position.x, tableBlock.position.y, tableBlock.position.z, 2), 15000);
+      } catch (e) {}
+      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 6 }) || tableBlock;
+    }
+    if (tableBlock) log(`gear craft: existing table @ ${tableBlock.position}`);
+
+    const tableItem = mcData.itemsByName.crafting_table;
+    log(`gear craft: table start, planks=${countPlanks()}`);
+    let tablePlaced = false;
+    if (!tableBlock) {
+      const tableOk = await craftAndVerify('crafting_table', tableItem.id, null, gen);
+      log(`gear craft: table item ${tableOk ? 'ok' : 'failed'}, inv=${invSummary()}`);
+      if (tableOk) {
+        const placed = await placeBlockNear('crafting_table');
+        tablePlaced = !!placed;
+        if (placed) tableBlock = placed;
+      }
+    }
+    if (!tableBlock) {
+      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 8 });
+    }
+    log(`gear craft: table placed=${tablePlaced}, block=${tableBlock ? 'yes' : 'no'}, inv=${invSummary()}`);
+
+    for (const toolName of ['wooden_pickaxe', 'wooden_sword', 'wooden_axe']) {
+      if (gen !== gearGen) return false;
+      const item = mcData.itemsByName[toolName];
+      if (!item) continue;
+      const ok = await craftAndVerify(toolName, item.id, tableBlock || null, gen);
+      log(`gear craft: ${toolName} ${ok ? 'ok' : 'failed'}, inv=${invSummary()}`);
+    }
+    const ok = !!(bestWeapon() || findPickaxe());
+    log(`gear: emergency craft ${ok ? 'ok' : 'failed'} (${invSummary()})`);
+    return ok;
+  } catch (e) {
+    log('gear craft error:', e && e.message ? e.message : e);
+    return false;
+  }
+}
+
+function doGear() {
+  const weapon = bestWeapon();
+  const pick = findPickaxe();
+  const armor = bot ? bot.inventory.items().filter((i) => /_(helmet|chestplate|leggings|boots)$/.test(i.name)) : [];
+  const parts = [weapon ? weapon.name : 'no weapon', pick ? pick.name : 'no pickaxe', armor.length ? `${armor.length} armor` : 'no armor'];
+  if (weapon && pick) {
+    void equipBestWeapon();
+    void equipBestArmor();
+    queueChat(`Gear ready: ${parts.join(', ')}.`);
+    return;
+  }
+  queueChat(`Gear adhoora hai (${parts.join(', ')}), khud recover kar raha hoon...`);
+  void ensureGear(true);
+}
+
 function attackCooldownMs() {
   const name = bot && bot.heldItem ? bot.heldItem.name : '';
   if (/_sword$/.test(name)) return 640;
@@ -1451,6 +1822,8 @@ function clearMoveControls() {
 async function proFight(getTarget, opts = {}) {
   if (!bot || !bot.entity) return false;
   if (!ensurePathfinder()) return false;
+  if (fightActive) return false;
+  fightActive = true;
   const maxMs = Number(opts.maxMs) || 20000;
   const retreatHealth = Number(opts.retreatHealth) || 7;
   const anchor = opts.anchor || null;
@@ -1529,9 +1902,141 @@ async function proFight(getTarget, opts = {}) {
       await sleep(50);
     }
   } finally {
+    fightActive = false;
     clearMoveControls();
   }
   return attacked > 0;
+}
+
+// Paas ka sabse khatarnak hostile mob dhundo (players alag handle hote hain).
+function findThreat(radius = 14, opts = {}) {
+  if (!bot || !bot.entity || !bot.entities) return null;
+  const p = bot.entity.position;
+  const skipSleeping = opts.skipSleeping !== false;
+  return bot.nearestEntity((e) =>
+    e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
+    (!skipSleeping || e.name !== 'enderman') &&
+    e.position.distanceTo(p) <= radius
+  );
+}
+
+function nearestPlayerEntity(radius = 16) {
+  if (!bot || !bot.entity) return null;
+  return bot.nearestEntity((e) =>
+    e && e.type === 'player' && e.username && e.username !== bot.username &&
+    e.position && e.position.distanceTo(bot.entity.position) <= radius
+  );
+}
+
+function hasFoodItem() {
+  if (!bot) return false;
+  return bot.inventory.items().some((i) =>
+    /cooked_|bread|baked_potato|apple|carrot|melon_slice|sweet_berries|glow_berries|beef|porkchop|mutton|chicken|rabbit|rotten_flesh/.test(i.name)
+  );
+}
+
+// Khatarnak mob (creeper/warden) se door bhaago — melee me marna bewakoofi hai.
+async function fleeFrom(threat, ms = 2400) {
+  if (!bot || !bot.entity || !threat || !threat.position) return false;
+  if (Date.now() - lastFleeAt < 2500) return false;
+  lastFleeAt = Date.now();
+  fightToken++;
+  try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+  const p = bot.entity.position;
+  const dx = p.x - threat.position.x;
+  const dz = p.z - threat.position.z;
+  const len = Math.hypot(dx, dz) || 1;
+  const target = new Vec3(p.x + (dx / len) * 12, p.y, p.z + (dz / len) * 12);
+  log(`flee: ${threat.name} se door bhaag raha hoon`);
+  try { await bot.lookAt(target, true); } catch (e) {}
+  const end = Date.now() + ms;
+  try {
+    bot.setControlState('forward', true);
+    bot.setControlState('sprint', true);
+  } catch (e) {}
+  while (Date.now() < end && bot && bot.entity) {
+    // Rasta upar hai to jump, warna seedha bhaago.
+    try {
+      if (bot.entity.onGround && frontBlocked()) bot.setControlState('jump', true);
+      else bot.setControlState('jump', false);
+    } catch (e) {}
+    await sleep(100);
+  }
+  clearMoveControls();
+  if (typeof bot.health === 'number' && bot.health <= 10) await tryEat();
+  return true;
+}
+
+// Bhookh lage aur khana na ho to paas ka janwar maar ke raw food khao.
+async function huntFood() {
+  if (!bot || !bot.entity || !ensurePathfinder()) return false;
+  if (Date.now() - lastFoodHuntAt < 15000) return false;
+  const animals = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'mooshroom']);
+  const ent = bot.nearestEntity((e) =>
+    e && e.type === 'mob' && animals.has(e.name) && e.position && e.isValid &&
+    e.position.distanceTo(bot.entity.position) <= 24
+  );
+  if (!ent) return false;
+  lastFoodHuntAt = Date.now();
+  const id = ent.id;
+  log(`food: hunting ${ent.name} for food`);
+  await proFight(() => bot.entities[id], { maxMs: 15000, retreatHealth: 5 });
+  await collectNearbyItems(6);
+  return true;
+}
+
+// Ghar (EssentialsX homes h1/h2/h3) par safe jao.
+async function goSafeHome(reason) {
+  if (!bot || !bot.entity) return false;
+  if (Date.now() - lastHomeSafeAt < 60000) return false;
+  lastHomeSafeAt = Date.now();
+  stopGrind();
+  stopWood();
+  stopAreaMine();
+  log(`safehome: ${reason} (hp=${bot.health}, food=${bot.food}, pos=${bot.entity.position.toString()})`);
+  for (const h of ['h1', 'h2', 'h3']) {
+    if (!bot || !bot.entity) return false;
+    doCommand('home', h);
+    await sleep(3500);
+    if (!bot || !bot.entity) return false;
+    if (!findThreat(9) && !nearestPlayerEntity(14)) {
+      await ensureGear(false, { allowRejoin: false });
+      await tryEat();
+      log(`safehome: safe at home ${h}`);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Spawn par bar-bar maut (player/mob camp) — ghar bhaago, warna door bhaago.
+async function escapeSpawnCamp(reason = 'spawn camp') {
+  if (!bot || !bot.entity) return false;
+  log(`spawn camp escape: ${reason}`);
+  queueChat('Spawn pe camp ho raha hai, main safe jagah bhaag raha hoon...');
+  if (await goSafeHome(reason)) return true;
+  if (!bot || !bot.entity) return false;
+
+  const p = bot.entity.position.clone();
+  const angle = Math.random() * Math.PI * 2;
+  const tx = p.x + Math.cos(angle) * 90;
+  const tz = p.z + Math.sin(angle) * 90;
+  log(`spawn camp escape: running to ${Math.round(tx)},${Math.round(p.y)},${Math.round(tz)}`);
+  try {
+    await gotoGoal(new pathfinderLib.goals.GoalNear(tx, p.y, tz, 2), 30000);
+  } catch (e) {}
+  if (bot && bot.entity && bot.entity.position.distanceTo(p) < 12) {
+    try { await bot.lookAt(new Vec3(tx, p.y, tz), true); } catch (e) {}
+    try {
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', true);
+    } catch (e) {}
+    await sleep(5000);
+    clearMoveControls();
+  }
+  log(`spawn camp escape done at ${bot && bot.entity ? bot.entity.position.toString() : '?'}`);
+  await ensureGear(false, { allowRejoin: false });
+  return true;
 }
 
 function doPvp(name) {
@@ -1562,12 +2067,13 @@ function doPvp(name) {
   })();
 }
 
-function startGrind(mode, anchor, radius) {
+function startGrind(mode, anchor, radius, opts = {}) {
   clearGrindTimer();
   grindGen++;
   grindMode = ['mobs', 'mine', 'farm'].includes(mode) ? mode : 'mobs';
   grindRadius = Math.max(8, Math.min(64, Number(radius) || 24));
   grindAnchor = anchor || (bot && bot.entity ? bot.entity.position.clone() : null);
+  grindAuto = !!opts.auto;
   grindBusy = false;
   grindStats.kills = 0;
   grindStats.mined = 0;
@@ -1585,6 +2091,7 @@ function stopGrind() {
   grindMode = null;
   grindAnchor = null;
   grindBusy = false;
+  grindAuto = false;
   currentTask = null;
   saveState();
   log(`grind stopped (fights ${grindStats.kills}, mined ${grindStats.mined}, crops ${grindStats.harvested}, dug ${grindStats.dug})`);
@@ -1600,7 +2107,7 @@ function resumeGrind() {
     return;
   }
   log(`resuming grind: ${grindMode}`);
-  startGrind(grindMode, grindAnchor, grindRadius);
+  startGrind(grindMode, grindAnchor, grindRadius, { auto: grindAuto });
 }
 
 async function grindLoop(gen) {
@@ -1648,12 +2155,12 @@ async function grindAntiStuck(gen) {
 async function grindMobsOnce() {
   if (!ensurePathfinder() || !bot.entity) return;
   const anchor = grindAnchor || bot.entity.position;
-  const lowHP = typeof bot.health === 'number' && bot.health <= 10;
-  const SKIP_WHEN_HURT = ['creeper', 'warden', 'ravager', 'ghast', 'blaze', 'witch', 'piglin_brute'];
+  // Ye mobs melee me maut la sakte hain — auto-defend inhe flee karta hai.
+  const AVOID_MELEE = ['creeper', 'warden', 'ravager', 'ghast', 'blaze', 'witch', 'piglin_brute', 'enderman', 'breeze'];
   const findMob = () => bot.nearestEntity((e) =>
     e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
     e.position.distanceTo(anchor) <= grindRadius &&
-    (!lowHP || !SKIP_WHEN_HURT.includes(e.name))
+    !AVOID_MELEE.includes(e.name)
   );
   let ent = findMob();
 
@@ -2196,8 +2703,10 @@ function doStatus() {
     ? `${grindMode} (${grindStats.kills}k/${grindStats.mined}m/${grindStats.harvested}c)`
     : 'off';
   const doing = tunnelBusy ? 'tunnel' : roomBusy ? 'room' : (currentTask ? currentTask.type : 'idle');
-  queueChat(`HP ${hp}/20, food ${food}/20, ${dim} ${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)} | grind ${grind} | wood ${countLogs()} | ${doing}`);
-  log('task status');
+  const weapon = bestWeapon();
+  const gearStr = weapon ? weapon.name : 'no-gear';
+  queueChat(`HP ${hp}/20, food ${food}/20, ${dim} ${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)} | ${grind} | wood ${countLogs()} | gear ${gearStr} | ${doing}`);
+  log(`status: hp=${hp} food=${food} pos=${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)} dim=${dim} gear=${gearStr} doing=${doing} inv=${invSummary()}`);
 }
 
 // ===== Biome discovery + memory =====
@@ -2223,16 +2732,233 @@ function saveBiomes() {
   }
 }
 
-function biomeNameAt(pos) {
-  try {
-    const b = bot.blockAt(pos.floored());
-    if (!b || !b.biome) return null;
-    const bi = b.biome;
-    if (typeof bi === 'string') return bi.replace('minecraft:', '');
-    return (bi.name || bi.displayName || '').replace('minecraft:', '') || null;
-  } catch (e) {
-    return null;
+// ===== World seed + offline knowledge (slime chunks) =====
+function loadSeed() {
+  let saved = '';
+  try { if (fs.existsSync(SEED_FILE)) saved = fs.readFileSync(SEED_FILE, 'utf8').trim(); } catch (e) {}
+  if (!/^-?\d+$/.test(saved)) {
+    saved = DEFAULT_SEED;
+    try { fs.writeFileSync(SEED_FILE, saved + '\n', 'utf8'); } catch (e) {}
   }
+  worldSeed = saved;
+  return worldSeed;
+}
+
+function saveSeed(value) {
+  const v = String(value || '').replace(/[^0-9-]/g, '');
+  if (!/^-?\d+$/.test(v)) return false;
+  worldSeed = v;
+  try { fs.writeFileSync(SEED_FILE, v + '\n', 'utf8'); } catch (e) {}
+  return true;
+}
+
+// Java int (32-bit) wrap — Minecraft ka slime chunk formula int overflow use karta hai.
+function i32(n) {
+  return Number(BigInt.asIntN(32, BigInt(Math.trunc(n))));
+}
+
+function big64(n) {
+  return BigInt.asIntN(64, BigInt(n));
+}
+
+// Standard Minecraft slime chunk check (seed + chunk coords).
+function slimeChunkAt(cx, cz, seedStr) {
+  const seedNum = BigInt(seedStr || worldSeed || DEFAULT_SEED);
+  const x = Math.trunc(cx);
+  const z = Math.trunc(cz);
+  // x*x*4987142 aur x*5947611 int me overflow hote hain; z*z*4392871 long hai.
+  const t1 = i32(i32(x * x) * 0x4c1906);
+  const t2 = i32(x * 0x5ac0db);
+  const t3 = BigInt(Math.trunc(z * z)) * 0x4307a7n;
+  const t4 = i32(z * 0x5f24f);
+  const mixed = big64(big64(seedNum + BigInt(t1) + BigInt(t2) + t3 + BigInt(t4)) ^ 0x3ad8025fn);
+  const state = (mixed ^ 0x5deece66dn) & ((1n << 48n) - 1n);
+  const next = (state * 0x5deece66dn + 0xbn) & ((1n << 48n) - 1n);
+  return Number((next >> 17n) % 10n) === 0;
+}
+
+function nearestSlimeChunk(maxChunks = 24) {
+  const p = bot && bot.entity ? bot.entity.position : new Vec3(0, 64, 0);
+  const pcx = Math.floor(p.x / 16);
+  const pcz = Math.floor(p.z / 16);
+  let best = null;
+  for (let r = 0; r <= maxChunks; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const cx = pcx + dx;
+        const cz = pcz + dz;
+        if (!slimeChunkAt(cx, cz)) continue;
+        const bx = cx * 16 + 8;
+        const bz = cz * 16 + 8;
+        const dist = Math.hypot(bx - p.x, bz - p.z);
+        if (!best || dist < best.dist) best = { cx, cz, x: bx, z: bz, dist: Math.round(dist) };
+      }
+    }
+    if (best && best.dist <= r * 16) break;
+  }
+  return best;
+}
+
+function doSlime() {
+  if (!worldSeed) loadSeed();
+  const s = nearestSlimeChunk(24);
+  if (!s) {
+    queueChat(`Slime chunk 24 chunks (${24 * 16} blocks) ke andar nahi mila. Thoda door jao ya seed check karo.`);
+    return;
+  }
+  log(`slime: nearest chunk ${s.cx},${s.cz} at ${s.x},${s.z} (${s.dist} blocks)`);
+  queueChat(`Nearest slime chunk: x=${s.x}, z=${s.z} (chunk ${s.cx},${s.cz}), ${s.dist} blocks door. Wahan y=40 ke paas 3x3 room banao.`);
+}
+
+// ===== Landmark memory (village / dungeon / portal) =====
+const LANDMARK_SETS = {
+  village: ['bell', 'composter', 'lectern', 'grindstone', 'smithing_table', 'blast_furnace', 'smoker', 'cartography_table', 'fletching_table', 'loom', 'stonecutter'],
+  dungeon: ['spawner', 'mossy_cobblestone'],
+  trial_chamber: ['trial_spawner', 'vault'],
+  nether_portal: ['nether_portal'],
+  end_portal: ['end_portal_frame', 'end_portal'],
+};
+
+function loadLandmarks() {
+  if (landmarksLoaded) return landmarks;
+  landmarksLoaded = true;
+  try {
+    if (fs.existsSync(LANDMARKS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(LANDMARKS_FILE, 'utf8'));
+      if (data && typeof data === 'object') landmarks = data;
+    }
+  } catch (e) {
+    log('landmarks load error:', e.message);
+  }
+  return landmarks;
+}
+
+function saveLandmarks() {
+  try {
+    fs.writeFileSync(LANDMARKS_FILE, JSON.stringify(landmarks, null, 2), 'utf8');
+  } catch (e) {
+    log('landmarks save error:', e.message);
+  }
+}
+
+function recordLandmarks(quiet) {
+  if (!bot || !bot.entity || !bot.findBlocks) return;
+  const now = Date.now();
+  if (!quiet && now - lastLandmarkScanAt < 15000) return;
+  lastLandmarkScanAt = now;
+  loadLandmarks();
+  const p = bot.entity.position.floored();
+  const dim = bot.game && bot.game.dimension ? bot.game.dimension.replace('minecraft:', '') : '?';
+  let found = 0;
+  for (const [cat, names] of Object.entries(LANDMARK_SETS)) {
+    let positions = [];
+    try {
+      positions = bot.findBlocks({
+        matching: (b) => b && names.includes(b.name),
+        maxDistance: 28,
+        count: 12,
+      });
+    } catch (e) { continue; }
+    const need = cat === 'village' ? 2 : 1;
+    if (positions.length < need) continue;
+    const list = landmarks[cat] || (landmarks[cat] = []);
+    const near = list.some((l) => Math.abs(l.x - p.x) <= 32 && Math.abs(l.z - p.z) <= 32 && l.dimension === dim);
+    if (near) continue;
+    list.push({ x: p.x, y: p.y, z: p.z, dimension: dim, foundAt: now });
+    if (list.length > 30) list.shift();
+    found++;
+    log(`landmark: ${cat} at ${p.x},${p.y},${p.z} (${positions.length} blocks)`);
+    if (!quiet) queueChat(`Landmark yaad mila: ${cat} @ ${p.x}, ${p.y}, ${p.z}`);
+  }
+  if (found) saveLandmarks();
+}
+
+function nearestLandmark() {
+  loadLandmarks();
+  if (!bot || !bot.entity) return null;
+  const p = bot.entity.position;
+  let best = null;
+  for (const [cat, list] of Object.entries(landmarks)) {
+    for (const l of list || []) {
+      const d = Math.hypot(l.x - p.x, l.z - p.z);
+      if (!best || d < best.dist) best = { cat, ...l, dist: Math.round(d) };
+    }
+  }
+  return best;
+}
+
+function doLandmarks() {
+  loadLandmarks();
+  const cats = Object.keys(landmarks).filter((c) => (landmarks[c] || []).length);
+  if (!cats.length) {
+    queueChat('Abhi koi landmark yaad nahi hai. "explore 10" bolo, main village/dungeon scan karunga.');
+    return;
+  }
+  const p = bot && bot.entity ? bot.entity.position : null;
+  const parts = [];
+  for (const cat of cats) {
+    const list = landmarks[cat].slice().sort((a, b) => (p ? Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z) : 0));
+    const l = list[0];
+    parts.push(`${cat} @ ${l.x},${l.z}${p ? ` (${Math.round(Math.hypot(l.x - p.x, l.z - p.z))}b)` : ''}`);
+  }
+  queueChat(`Yaad hai: ${parts.slice(0, 5).join(' | ')}`);
+}
+
+function doWhere() {
+  if (!bot || !bot.entity) return;
+  if (!worldSeed) loadSeed();
+  const p = bot.entity.position;
+  const biome = biomeNameAt(p) || 'unknown';
+  const dim = bot.game && bot.game.dimension ? bot.game.dimension.replace('minecraft:', '') : '?';
+  const night = isNight() ? 'raat' : 'din';
+  const lm = nearestLandmark();
+  const lmStr = lm ? `, nearest ${lm.cat} ${lm.dist}b` : '';
+  queueChat(`Main ${biome} me hoon @ ${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)} (${dim}, ${night})${lmStr}. Seed ${worldSeed}.`);
+  log(`where: ${biome} ${p.toString()} dim=${dim}`);
+}
+
+function isNight() {
+  const t = bot && bot.time ? bot.time.timeOfDay : null;
+  return typeof t === 'number' && t >= 13000 && t <= 23000;
+}
+
+function onlinePlayerNames() {
+  if (!bot || !bot.players) return [];
+  const isBotName = (n) =>
+    /^(ayaanxbot\d*|xpfarmer|ayaanxcloudtest\d*|ayaanxki?t?test\d*)$/i.test(n) ||
+    CONFIG.botNames.some((b) => b.toLowerCase() === n.toLowerCase());
+  return Object.keys(bot.players).filter((n) => n && n !== bot.username && !isBotName(n));
+}
+
+
+function biomeNameAt(pos) {
+  const bp = pos.floored();
+  try {
+    const b = bot.blockAt(bp);
+    const bi = b && b.biome;
+    if (bi) {
+      const raw = typeof bi === 'string' ? bi : (bi.name || bi.displayName || '');
+      if (raw) return String(raw).replace('minecraft:', '');
+      if (typeof bi === 'object' && typeof bi.id === 'number' && bot.registry && bot.registry.biomes) {
+        const entry = bot.registry.biomes[bi.id];
+        const nm = entry && (entry.name || entry.displayName);
+        if (nm) return String(nm).replace('minecraft:', '');
+      }
+    }
+    // Fallback: chunk column se biome id nikaalo.
+    const col = bot.world && bot.world.getColumnAt ? bot.world.getColumnAt(bp) : null;
+    if (col && typeof col.getBiome === 'function' && bot.registry && bot.registry.biomes) {
+      let id = null;
+      try { id = col.getBiome(bp.x & 15, bp.y, bp.z & 15); } catch (e) { id = null; }
+      if (typeof id === 'number') {
+        const entry = bot.registry.biomes[id] || (bot.registry.biomesArray || [])[id];
+        const nm = entry && (entry.name || entry.displayName);
+        if (nm) return String(nm).replace('minecraft:', '');
+      }
+    }
+  } catch (e) {}
+  return null;
 }
 
 // Naya biome mile to file me coords ke sath yaad rakho. Naya mila to true.
@@ -2269,26 +2995,49 @@ async function doExplore(args, job) {
   let found = 0;
   try {
     recordBiome(true);
+    recordTreesNearby(32);
     let rounds = 0;
-    while (gen === exploreGen && Date.now() < until && bot && bot.entity) {
+    while (gen === exploreGen && Date.now() < until) {
+      if (!bot || !bot.entity) {
+        await sleep(2000);
+        continue;
+      }
       rounds++;
       const p = bot.entity.position;
       const angle = Math.random() * Math.PI * 2;
-      const dist = 40 + Math.random() * 60;
+      const dist = 14 + Math.random() * 14;
       const target = new Vec3(p.x + Math.cos(angle) * dist, p.y, p.z + Math.sin(angle) * dist);
-      try {
-        await gotoGoal(new pathfinderLib.goals.GoalNear(target.x, target.y, target.z, 5), 25000);
-      } catch (e) {
-        log('explore move error:', e && e.message ? e.message : e);
+      let moved = false;
+      if (inWaterNow()) {
+        await swimToward(target, 2200);
+        moved = true;
+      } else {
+        try {
+          moved = await gotoGoal(new pathfinderLib.goals.GoalNear(target.x, target.y, target.z, 3), 15000);
+        } catch (e) {
+          log('explore move error:', e && e.message ? e.message : e);
+        }
       }
-      if (gen !== exploreGen || !bot || !bot.entity) break;
+      if (!moved && gen === exploreGen) {
+        // Path fail hua to manual short walk — phir bhi naya area dekhne ko mile.
+        await walkToward(new Vec3(target.x, target.y, target.z), 1400);
+        await sleep(400);
+      }
+      if (gen !== exploreGen) break;
+      if (!bot || !bot.entity) {
+        await sleep(2000);
+        continue;
+      }
+      const hereNow = bot.entity.position.floored();
+      log(`explore pos ${hereNow.x},${hereNow.y},${hereNow.z} biome=${biomeNameAt(hereNow) || '?'}`);
       if (recordBiome()) found++;
+      recordTreesNearby(48);
       await collectNearbyItems(6);
       if (typeof bot.food === 'number' && bot.food <= 16) await tryEat();
-      if (rounds % 3 === 0) log(`explore: ${Math.round((until - Date.now()) / 1000)}s left, ${Object.keys(biomes).length} biomes known`);
+      if (rounds % 3 === 0) log(`explore: ${Math.round((until - Date.now()) / 1000)}s left, ${Object.keys(biomes).length} biomes, ${Object.keys(loadTrees()).length} trees`);
     }
-    log(`explore done: ${found} naye biomes, total ${Object.keys(loadBiomes()).length}`);
-    queueChat(`Ghoom ke ${found} naye biome mile. Total ${Object.keys(loadBiomes()).length} yaad hain.`);
+    log(`explore done: ${found} naye biomes, total ${Object.keys(loadBiomes()).length} biomes / ${Object.keys(loadTrees()).length} trees`);
+    queueChat(`Ghoom ke ${found} naye biome mile. Total ${Object.keys(loadBiomes()).length} biomes, ${Object.keys(loadTrees()).length} trees yaad hain.`);
   } catch (e) {
     log('explore error:', e && e.message ? e.message : e);
   } finally {
@@ -2308,6 +3057,227 @@ function doBiomes() {
   const list = names.slice(-6).map((n) => `${n}(${biomes[n].x},${biomes[n].z})`).join(', ');
   queueChat(`Biomes (${names.length}): ${list}${names.length > 6 ? ' ...' : ''}`);
   log(`biomes list: ${names.join(', ')}`);
+}
+
+// ===== Tree memory =====
+function loadTrees() {
+  if (treesLoaded) return trees;
+  treesLoaded = true;
+  try {
+    if (fs.existsSync(TREES_FILE)) {
+      const data = JSON.parse(fs.readFileSync(TREES_FILE, 'utf8'));
+      if (data && typeof data === 'object') trees = data;
+    }
+  } catch (e) {
+    log('trees load error:', e.message);
+  }
+  return trees;
+}
+
+function saveTrees() {
+  try {
+    fs.writeFileSync(TREES_FILE, JSON.stringify(trees, null, 2), 'utf8');
+  } catch (e) {
+    log('trees save error:', e.message);
+  }
+}
+
+// Aas-paas ke tree (base log) yaad karo. Naye mile to count return.
+function recordTreesNearby(radius = 24) {
+  if (!bot || !bot.entity) return 0;
+  loadTrees();
+  let added = 0;
+  let positions = [];
+  try {
+    positions = bot.findBlocks({
+      matching: (b) => b && isTreeLogName(b.name),
+      maxDistance: radius,
+      count: 96,
+    });
+  } catch (e) {
+    return 0;
+  }
+  for (const pos of positions) {
+    const b = bot.blockAt(pos);
+    if (!b) continue;
+    const below = bot.blockAt(pos.offset(0, -1, 0));
+    if (below && isTreeLogName(below.name)) continue; // sirf base log
+    const key = `${pos.x},${pos.y},${pos.z}`;
+    if (trees[key]) continue;
+    trees[key] = { x: pos.x, y: pos.y, z: pos.z, type: b.name, seenAt: Date.now() };
+    added++;
+  }
+  if (added) {
+    saveTrees();
+    log(`trees: ${added} naye tree yaad kiye (total ${Object.keys(trees).length})`);
+  } else if (radius >= 32) {
+    log(`trees: is radius (${radius}) me naya tree nahi mila (total ${Object.keys(trees).length})`);
+  }
+  return added;
+}
+
+// "trees" — yaad kiye hue trees ke coords batao.
+function doTrees() {
+  loadTrees();
+  const list = Object.values(trees);
+  if (!list.length) {
+    queueChat('Abhi tak koi tree yaad nahi hai — "explore 5" bolo, main ghoom ke yaad rakhta hoon.');
+    return;
+  }
+  if (!bot || !bot.entity) return;
+  const p = bot.entity.position;
+  const near = list
+    .map((t) => ({ t, d: Math.hypot(t.x - p.x, t.z - p.z) }))
+    .sort((a, b) => a.d - b.d)
+    .slice(0, 6)
+    .map((o) => o.t);
+  const msg = near.map((t) => `${t.type.replace(/_log$/, '')} ${t.x},${t.y},${t.z}`).join(' | ');
+  queueChat(`Trees (${list.length} yaad, paas ke 6): ${msg}`);
+  log(`trees list: ${near.map((t) => `${t.x},${t.y},${t.z}`).join(' ')}`);
+}
+
+// ===== XpFarmer: ek jagah shift karke aage-peeche 24/7 =====
+// Door ke target tak chalna: pathfinder unloaded chunks pe path nahi deta,
+// isliye 40-50 block ke chhote steps me chalte hain (chunks khud load hote hain).
+async function marchTo(target, gen) {
+  let lastLog = 0;
+  while (gen === xpFarmerGen && xpFarmerOn && bot && bot.entity) {
+    const p = bot.entity.position;
+    const d = Math.hypot(target.x - p.x, target.z - p.z);
+    if (d < 3) return true;
+    const step = Math.min(44, d);
+    const t = new Vec3(p.x + ((target.x - p.x) / d) * step, p.y, p.z + ((target.z - p.z) / d) * step);
+    let ok = false;
+    if (inWaterNow()) {
+      // Pani me doob ke marna nahi hai — pehle upar (surface) aao, phir aage.
+      await swimToward(new Vec3(t.x, p.y + 2.5, t.z), 2000);
+      ok = true;
+    } else if (ensurePathfinder()) {
+      try {
+        ok = await gotoGoal(new pathfinderLib.goals.GoalNear(t.x, t.y, t.z, 3), 20000);
+      } catch (e) {
+        ok = false;
+      }
+    }
+    if (!ok) await walkToward(t, 2400);
+    if (Date.now() - lastLog > 60000) {
+      lastLog = Date.now();
+      const np = bot.entity.position;
+      log(`xp farmer: ${Math.round(Math.hypot(target.x - np.x, target.z - np.z))} blocks baaki (at ${np.x.toFixed(0)},${np.y.toFixed(0)},${np.z.toFixed(0)})`);
+    }
+    await sleep(300);
+  }
+  return false;
+}
+
+async function runXpFarmer(gen) {
+  if (!bot || !bot.entity) return;
+  const target = new Vec3(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z);
+  log(`xp farmer: ${XP_FARMER.name} ko ${XP_FARMER.x},${XP_FARMER.y},${XP_FARMER.z} pe le ja raha hoon`);
+  queueChat(`Xp farmer on: ${XP_FARMER.name} ${Math.round(XP_FARMER.x)},${XP_FARMER.y},${Math.round(XP_FARMER.z)} pe shift karke aage-peeche chalega.`);
+  await marchTo(target, gen);
+  if (gen !== xpFarmerGen || !xpFarmerOn) return;
+  const p0 = bot.entity.position;
+  const near = Math.hypot(p0.x - XP_FARMER.x, p0.z - XP_FARMER.z) < 3;
+  log(`xp farmer: loop start (spot pe ${near ? 'pahunch gaya' : 'nahi pahunch paya, wahin se loop'})`);
+
+  let dirForward = true;
+  while (gen === xpFarmerGen && xpFarmerOn) {
+    // Death/respawn ke baad bhi loop chalta rahe (24/7 ka asli matlab).
+    if (!bot || !bot.entity) {
+      await sleep(2000);
+      continue;
+    }
+    try {
+      const p = bot.entity.position;
+      const away = Math.hypot(p.x - XP_FARMER.x, p.z - XP_FARMER.z);
+      // Spot se door ho gaya (respawn/knockback) to wapas aao — door ho to march.
+      if (away > 20) {
+        log(`xp farmer: spot se ${Math.round(away)} blocks door hoon, wapas chal raha hoon`);
+        await marchTo(new Vec3(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z), gen);
+      } else if (away > 4 && ensurePathfinder()) {
+        try {
+          await gotoGoal(new pathfinderLib.goals.GoalNear(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 1), 30000);
+        } catch (e) {}
+      }
+      // Shift pakde raho (crouch), aur kabhi aage kabhi peeche.
+      bot.setControlState('sneak', true);
+      const ctrl = dirForward ? 'forward' : 'back';
+      bot.setControlState(ctrl, true);
+      await sleep(300 + Math.random() * 250);
+      bot.setControlState(ctrl, false);
+      if (!runXpFarmer.lastLog || Date.now() - runXpFarmer.lastLog > 30000) {
+        runXpFarmer.lastLog = Date.now();
+        const pp = bot.entity.position;
+        log(`xp farmer: chal raha hoon at ${pp.x.toFixed(1)},${pp.y.toFixed(1)},${pp.z.toFixed(1)}`);
+      }
+      dirForward = !dirForward;
+    } catch (e) {}
+    await sleep(2500 + Math.random() * 2500);
+  }
+  clearMoveControls();
+  log('xp farmer: loop band');
+}
+
+async function startXpFarmer() {
+  if (xpFarmerOn) {
+    queueChat('Xp farmer already on hai.');
+    return;
+  }
+  xpFarmerOn = true;
+  xpFarmerGen++;
+  stopGrind();
+  stopWood();
+  clearRotationTimer();
+  currentTask = { type: 'xp-farmer', startedAt: Date.now() };
+  if (bot && bot.username && bot.username !== XP_FARMER.name) {
+    CONFIG.username = XP_FARMER.name;
+    saveState();
+    log(`xp farmer: naam badal ke ${XP_FARMER.name}, reconnect kar raha hoon`);
+    try { bot.quit('xp-farmer'); } catch (e) {}
+    return;
+  }
+  CONFIG.username = XP_FARMER.name;
+  saveState();
+  if (bot && bot.entity) void runXpFarmer(++xpFarmerGen);
+  else queueChat('Connect hote hi xp farmer start ho jayega.');
+}
+
+function stopXpFarmer() {
+  if (!xpFarmerOn) {
+    queueChat('Xp farmer on hi nahi hai.');
+    return;
+  }
+  xpFarmerOn = false;
+  xpFarmerGen++;
+  currentTask = null;
+  clearMoveControls();
+  CONFIG.username = CONFIG.botNames[0];
+  saveState();
+  log('xp farmer: off');
+  queueChat(`Xp farmer band. ${CONFIG.username} pe wapas jaaunga.`);
+  if (bot && bot.username !== CONFIG.username) {
+    try { bot.quit('xp-farmer-off'); } catch (e) {}
+  }
+}
+
+// "seed <number>" — world seed save/padho.
+function doSeed(args) {
+  const value = String((args && args.value) || '').replace(/[^0-9-]/g, '');
+  if (!value) {
+    loadSeed();
+    const s = nearestSlimeChunk(8);
+    const lm = nearestLandmark();
+    const extra = `${s ? ` Nearest slime chunk x=${s.x}, z=${s.z} (${s.dist}b).` : ''}${lm ? ` Nearest ${lm.cat} ${lm.dist}b.` : ''}`;
+    queueChat(`Seed: ${worldSeed}.${extra}`);
+    return;
+  }
+  if (!saveSeed(value)) {
+    queueChat('Seed galat lag raha hai, sahi number bolo.');
+    return;
+  }
+  log(`seed saved: ${value}`);
+  queueChat(`Seed yaad hai: ${value}. Ab "slime" aur "landmarks" bhi poochh sakte ho.`);
 }
 
 // "debug" — bot ke aas-paas ke blocks log me dump karo (diagnostics).
@@ -2393,6 +3363,25 @@ function countLogs() {
     .reduce((n, i) => n + i.count, 0);
 }
 
+function countPlanks() {
+  if (!bot) return 0;
+  return bot.inventory.items()
+    .filter((i) => /_planks$/.test(i.name))
+    .reduce((n, i) => n + i.count, 0);
+}
+
+function countSticks() {
+  if (!bot) return 0;
+  return bot.inventory.items()
+    .filter((i) => i.name === 'stick')
+    .reduce((n, i) => n + i.count, 0);
+}
+
+function invSummary() {
+  if (!bot) return '?';
+  return bot.inventory.items().map((i) => `${i.name}x${i.count}`).join(', ') || 'empty';
+}
+
 function findAxe() {
   if (!bot) return null;
   return bot.inventory.items().find((i) => /_axe$/.test(i.name)) || null;
@@ -2448,9 +3437,99 @@ async function wanderRandom(dist = 12) {
   } catch (e) {}
 }
 
-async function walkToward(target, ms = 3000) {
+function waterAt(pos) {
+  if (!bot) return false;
+  const b = bot.blockAt(pos.floored());
+  return !!b && /water/.test(b.name);
+}
+
+function inWaterNow() {
+  if (!bot || !bot.entity) return false;
+  return waterAt(bot.entity.position);
+}
+
+// Paani ke paas ka sabse nazdeek dry kinara dhundo (feet/head khali, niche solid).
+function findShoreTarget(here) {
+  if (!bot) return null;
+  const offsets = [];
+  for (let r = 2; r <= 9; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        offsets.push([dx, dz, r]);
+      }
+    }
+  }
+  offsets.sort((a, b) => a[2] - b[2]);
+  for (const [dx, dz] of offsets) {
+    const under = bot.blockAt(here.offset(dx, -1, dz));
+    const feet = bot.blockAt(here.offset(dx, 0, dz));
+    const head = bot.blockAt(here.offset(dx, 1, dz));
+    if (!under || under.boundingBox !== 'block') continue;
+    if (/water|lava/.test(under.name)) continue;
+    if (!feet || feet.boundingBox !== 'empty' || /water|lava/.test(feet.name)) continue;
+    if (!head || head.boundingBox !== 'empty' || /water|lava/.test(head.name)) continue;
+    return new Vec3(here.x + dx + 0.5, here.y, here.z + dz + 0.5);
+  }
+  return null;
+}
+
+// Pani me tairaana: shift se neeche doobna, jump se upar aana, warna walk.
+async function swimToward(target, ms = 2500) {
   if (!bot || !bot.entity) return;
   try { bot.pathfinder.setGoal(null); } catch (e) {}
+  try { bot.setControlState('sprint', false); } catch (e) {}
+  const end = Date.now() + ms;
+  let lastLog = 0;
+  while (Date.now() < end && bot && bot.entity) {
+    const p = bot.entity.position;
+    const dx = (target.x + 0.5) - p.x;
+    const dz = (target.z + 0.5) - p.z;
+    const flat = Math.hypot(dx, dz);
+    try { await bot.look(Math.atan2(-dx, -dz), 0, true); } catch (e) {}
+    try {
+      bot.setControlState('forward', flat > 0.8);
+      const dy = target.y - p.y;
+      // Neeche jaana hai -> shift (doobna). Upar jaana hai -> jump (tairna).
+      bot.setControlState('sneak', dy < -0.4);
+      bot.setControlState('jump', dy > 0.4);
+    } catch (e) {}
+    if (Date.now() - lastLog > 5000) {
+      lastLog = Date.now();
+      log(`swim: (${p.x.toFixed(0)},${p.y.toFixed(0)},${p.z.toFixed(0)}) -> y ${Number(target.y).toFixed(0)}`);
+    }
+    await sleep(80);
+  }
+  clearMoveControls();
+}
+
+// Samne 1 block ka step hai (chadhna hai) ya khadda? Jump sirf tab jab zaroorat ho.
+function stepAhead() {
+  if (!bot || !bot.entity) return null;
+  const p = bot.entity.position.floored();
+  const yaw = bot.entity.yaw || 0;
+  const dx = Math.round(-Math.sin(yaw));
+  const dz = Math.round(-Math.cos(yaw));
+  if (!dx && !dz) return null;
+  const solid = (b) => !!b && b.boundingBox === 'block';
+  const feet = bot.blockAt(p.offset(dx, 0, dz));
+  const above = bot.blockAt(p.offset(dx, 1, dz));
+  const above2 = bot.blockAt(p.offset(dx, 2, dz));
+  const belowNext = bot.blockAt(p.offset(dx, -1, dz));
+  return {
+    stepUp: solid(feet) && !solid(above) && !solid(above2),
+    wall: solid(above) || solid(above2),
+    gap: !solid(feet) && !solid(belowNext),
+  };
+}
+
+async function walkToward(target, ms = 3000, allowJump = true) {
+  if (!bot || !bot.entity) return;
+  try { bot.pathfinder.setGoal(null); } catch (e) {}
+  if (inWaterNow()) {
+    await swimToward(target, ms);
+    return;
+  }
   const end = Date.now() + ms;
   while (Date.now() < end && bot && bot.entity) {
     try {
@@ -2460,9 +3539,11 @@ async function walkToward(target, ms = 3000) {
       await bot.look(yaw, 0, true);
       bot.setControlState('forward', true);
       bot.setControlState('sprint', true);
-      if (bot.entity.onGround && Math.random() < 0.25) {
+      // Gurhutv kaam karta hai: sirf 1-block step ya gap pe jump, warna zameen pe chalte raho.
+      const st = allowJump && bot.entity.onGround ? stepAhead() : null;
+      if (st && (st.stepUp || st.gap)) {
         bot.setControlState('jump', true);
-        setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 120);
+        setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 160);
       }
     } catch (e) {}
     await sleep(60);
@@ -2595,6 +3676,35 @@ async function craftFirst(recipes, count, table) {
     } catch (e) {
       log('craft attempt failed:', e.message);
     }
+  }
+  return false;
+}
+
+// Craft + verify: kabhi-kabhi server desync se craft "pass" hota hai par item nahi aata.
+async function craftAndVerify(itemName, itemId, table, gen, minCount = 1) {
+  if (!bot || !bot.entity) return false;
+  const have = () => bot
+    ? bot.inventory.items().filter((i) => i.name === itemName).reduce((n, i) => n + i.count, 0)
+    : 0;
+  if (have() >= minCount) return true;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (gen !== undefined && gen !== gearGen) return false;
+    const recipes = bot.recipesFor(itemId, null, 1, table || null);
+    if (!recipes.length) return false;
+    for (const recipe of recipes) {
+      try {
+        await bot.craft(recipe, 1, table || null);
+      } catch (e) {
+        log(`craft ${itemName} attempt ${attempt} error:`, e.message);
+      }
+      await sleep(450);
+      if (!bot || !bot.entity) return false;
+      if (have() >= minCount) {
+        log(`craft ${itemName}: ok (attempt ${attempt}, have ${have()})`);
+        return true;
+      }
+    }
+    log(`craft ${itemName}: verify fail (attempt ${attempt}, have ${have()}), retry`);
   }
   return false;
 }
@@ -2816,14 +3926,19 @@ async function executeAction(action, args, job) {
   if (action === 'none') return;
   args = args && typeof args === 'object' ? args : {};
 
-  const ownerOnly = new Set(['mine', 'collect', 'drop', 'goto', 'home', 'sethome', 'spawn', 'eat', 'attack', 'pvp', 'stay', 'grind', 'wood', 'tunnel', 'roommine', 'deposit', 'surface', 'explore']);
+  const ownerOnly = new Set(['mine', 'collect', 'drop', 'goto', 'home', 'sethome', 'spawn', 'eat', 'attack', 'pvp', 'stay', 'grind', 'wood', 'tunnel', 'roommine', 'deposit', 'surface', 'explore', 'seed', 'xpfarmer', 'xpfarmerstop', 'gear', 'auto', 'safehome']);
   if (ownerOnly.has(action) && !job.isOwner) {
     log(`task ${action} from ${job.name} skipped (owner only)`);
     return;
   }
 
+  // Owner ka naya order aaya to auto-grind chhod do (info commands chhod ke).
+  if (job.isOwner && autoWorkKind && !['status', 'inventory', 'seed', 'slime', 'landmarks', 'where', 'auto', 'biomes', 'trees', 'debug', 'gear'].includes(action)) {
+    stopAutoWork('owner command');
+  }
+
   // Grind chal raha ho to owner ka movement/task command pehle grind rok de.
-  const movementTasks = new Set(['come', 'follow', 'goto', 'mine', 'collect', 'guard', 'home', 'spawn', 'sethome', 'attack', 'pvp', 'wood', 'tunnel', 'roommine', 'deposit']);
+  const movementTasks = new Set(['come', 'follow', 'goto', 'mine', 'collect', 'guard', 'home', 'spawn', 'sethome', 'attack', 'pvp', 'wood', 'tunnel', 'roommine', 'deposit', 'gear', 'safehome']);
   if (grindMode && movementTasks.has(action)) {
     if (!job.isOwner) {
       log(`task ${action} from ${job.name} ignored while grind active (owner only override)`);
@@ -2868,6 +3983,16 @@ async function executeAction(action, args, job) {
       case 'debug': return doDebug();
       case 'explore': return doExplore(args, job);
       case 'biomes': return doBiomes();
+      case 'trees': return doTrees();
+      case 'seed': return doSeed(args);
+      case 'slime': return doSlime();
+      case 'landmarks': return doLandmarks();
+      case 'where': return doWhere();
+      case 'gear': return doGear();
+      case 'auto': return doAuto(args);
+      case 'safehome': return void goSafeHome('manual');
+      case 'xpfarmer': return startXpFarmer();
+      case 'xpfarmerstop': return stopXpFarmer();
       case 'stay': return postponeRotation(Number(args.hours) || 1, job.name, job.isWhisper);
       default: return;
     }
@@ -2883,9 +4008,11 @@ function setupPathfinder() {
     const movements = new pathfinderLib.Movements(bot);
     const byName = bot.registry && bot.registry.blocksByName ? bot.registry.blocksByName : {};
 
-    // Pro movement: sprint + parkour, safe drops, 1x1 tower nahi.
-    movements.canDig = false;
-    movements.allow1by1towers = true; // hole me phansa to pillar kar ke upar nikle
+    // Pro movement: sprint + parkour, safe drops, zaroorat par khud khod ke nikalna.
+    // canDig=true matlab deewar/hole me phansa to pathfinder khud rasta bana lega.
+    movements.canDig = true;
+    movements.digCost = 40;
+    movements.allow1by1towers = true;
     movements.allowParkour = true;
     movements.allowSprinting = true;
     movements.allowFreeMotion = false;
@@ -2893,29 +4020,31 @@ function setupPathfinder() {
     movements.dontCreateFlow = true;
     movements.maxDropDown = 4;
     movements.infiniteLiquidDropdownDistance = false;
-    movements.liquidCost = 6;
+    // Pani avoid nahi karo (warna river pe "no path"), bas mehnga rakho — swim code sambhal lega.
+    movements.liquidCost = 10;
     movements.entityCost = 4;
+    movements.canOpenDoors = true;
 
     // Hole se nikalne ke liye blocks (pillar escape).
-    for (const name of ['dirt', 'cobblestone', 'netherrack']) {
+    for (const name of ['dirt', 'cobblestone', 'stone', 'andesite', 'diorite', 'granite', 'netherrack', 'sand']) {
       if (bot.registry && bot.registry.itemsByName && bot.registry.itemsByName[name]) {
         movements.scafoldingBlocks.push(bot.registry.itemsByName[name].id);
       }
     }
 
     // Khatarnak blocks se door raho.
-    for (const name of ['cactus', 'magma_block', 'sweet_berry_bush', 'powder_snow']) {
+    for (const name of ['cactus', 'magma_block', 'sweet_berry_bush', 'powder_snow', 'lava', 'fire', 'campfire', 'soul_campfire']) {
       if (byName[name]) movements.blocksToAvoid.add(byName[name].id);
     }
-    // Paani me ghusna hi nahi — pathfinder wahan se nikal nahi pata.
-    if (byName.water) movements.blocksToAvoid.add(byName.water.id);
+    // Physics/gurhutv on hona chahiye — warna bot hawa me latak jata hai.
+    try { if (bot.physics) bot.physics.enabled = true; } catch (e) {}
 
     bot.pathfinder.setMovements(movements);
-    // Sadak par reliable: zyada soch, kam path-thrash (16ms pe recompute CPU khaata hai aur path badalta rehta hai).
-    bot.pathfinder.thinkTimeout = 5000;
-    bot.pathfinder.tickTimeout = 50;
+    // Zyada soch, kam path-thrash — pathfinder ko poora time do, warna "Took too long to decide path" aata hai.
+    bot.pathfinder.thinkTimeout = 12000;
+    bot.pathfinder.tickTimeout = 80;
     pathfinderReady = true;
-    log('pathfinder ready (fast sprint+parkour, auto pillar escape)');
+    log('pathfinder ready (dig+parkour+pillar escape, 12s think)');
   } catch (e) {
     log('pathfinder setup error:', e.message);
   }
@@ -2974,7 +4103,7 @@ function busyProgressReply(name) {
 async function processChat(job) {
   let result = null;
 
-  const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || exploreBusy ||
+  const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || exploreBusy || gearBusy ||
     (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit', 'explore'].includes(currentTask.type));
 
   // Busy task ke beech progress/sawaal par AI ka naya action start na ho.
@@ -3025,6 +4154,9 @@ function handleChat(username, message, isWhisper) {
 
   const raw = String(message || '').trim();
   if (!raw) return;
+
+  // Xp farmer kisi se baat nahi karta aur koi kaam nahi karta — bas aage-peeche chalta hai.
+  if (xpFarmerOn) return;
 
   // ClearLag/Server jaise plugin messages ko ignore karo.
   if (/^(clearlag|server|console|system)$/i.test(username)) return;
@@ -3093,6 +4225,11 @@ function startCommandFileWatcher() {
     if (!raw) return;
 
     const lower = raw.toLowerCase();
+    // Xp farmer mode me sirf ek hi command maani jati hai: bannd karna.
+    if (xpFarmerOn && !/\b(xp\s*farmer|xpfarmer)\b[^.]*\b(off|stop|band|rok)\b/.test(lower)) {
+      log(`command ignored (xp farmer mode): ${clip(raw, 60)}`);
+      return;
+    }
     const owner = 'AyaanXDeathh';
     const job = { name: owner, raw, lower, isWhisper: false, isOwner: true, at: Date.now() };
     log(`file command: ${clip(raw, 80)}`);
@@ -3226,6 +4363,40 @@ function findDropTarget() {
 }
 
 // Pro movement assist: fast sprint, block se nikalo, atakne par jump/dig.
+// Pro bridging: aage 1-block khadda ho to haath se block laga ke pul bana do.
+async function tryBridge() {
+  if (!bot || !bot.entity || !bot.entity.onGround) return false;
+  if (Date.now() - lastBridgeAt < 700) return false;
+  const block = bot.inventory.items().find((i) =>
+    /^(dirt|cobblestone|stone|andesite|diorite|granite|deepslate|tuff|sand|gravel|netherrack|.*_planks)$/.test(i.name)
+  );
+  if (!block) return false;
+  const p = bot.entity.position.floored();
+  const yaw = bot.entity.yaw || 0;
+  const dx = Math.round(-Math.sin(yaw));
+  const dz = Math.round(-Math.cos(yaw));
+  if (!dx && !dz) return false;
+  const ahead = bot.blockAt(p.offset(dx, 0, dz));
+  const aheadHead = bot.blockAt(p.offset(dx, 1, dz));
+  const aheadDown = bot.blockAt(p.offset(dx, -1, dz));
+  const below = bot.blockAt(p.offset(0, -1, 0));
+  if (!ahead || !below || !aheadDown) return false;
+  if (below.boundingBox !== 'block') return false;
+  // Aage feet/head khali hona chahiye, aur niche bhi khadda ho (warna normal step hai).
+  if (ahead.boundingBox !== 'empty' || aheadHead.boundingBox !== 'empty') return false;
+  if (aheadDown.boundingBox !== 'empty') return false;
+  if (/water|lava/.test(ahead.name) || /water|lava/.test(aheadDown.name)) return false;
+  lastBridgeAt = Date.now();
+  try {
+    await bot.equip(block, 'hand');
+    await bot.placeBlock(below, new Vec3(dx, 0, dz));
+    log(`bridge: placed ${block.name} at ${p.x + dx},${p.y - 1},${p.z + dz}`);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function proMovementTick() {
   if (!bot || !bot.entity || !bot.entity.position) return;
   if (proMovementTick.busy) return;
@@ -3235,6 +4406,76 @@ async function proMovementTick() {
     const here = p.floored();
     const feet = bot.blockAt(here);
     const head = bot.blockAt(here.offset(0, 1, 0));
+
+    // Void me gir gaya — /spawn se wapas.
+    if (p.y < -50 && Date.now() - lastVoidWarpAt > 20000) {
+      lastVoidWarpAt = Date.now();
+      log('movement: void me gir gaya, /spawn bhej raha hoon');
+      doCommand('spawn');
+      return;
+    }
+
+    // Oxygen khatam ho raha hai — surface par aao.
+    if (typeof bot.oxygenLevel === 'number' && bot.oxygenLevel <= 5 &&
+        (bot.entity.isInWater || (feet && /water/.test(feet.name)))) {
+      log('movement: oxygen low, upar aa raha hoon');
+      await swimToward(new Vec3(p.x, p.y + 8, p.z), 2000);
+      return;
+    }
+
+    // Pani me hai? Shift se neeche, jump se upar — pathfinder pani me bhram jata hai.
+    // Xp farmer apni spot pe hai to chhedo mat, wahan uska apna shift-loop chalta hai.
+    const atFarmerSpot = xpFarmerOn && Math.hypot(here.x - XP_FARMER.x, here.z - XP_FARMER.z) < 4;
+    if (inWaterNow() && !atFarmerSpot) {
+      const gp = bot.pathfinder && bot.pathfinder.goal ? bot.pathfinder.goal : null;
+      let target = gp && typeof gp.x === 'number' ? new Vec3(gp.x, gp.y, gp.z) : null;
+      // Goal nahi ya goal yahin hai — kinara dhundo, warna bot pool me hamesha tairta rahega.
+      if (!target || Math.hypot(target.x - here.x, target.z - here.z) < 2) {
+        target = findShoreTarget(here);
+        if (target) log(`movement: kinara mila ${Math.round(target.x)},${Math.round(target.z)} — bahar nikal raha hoon`);
+      }
+      if (!target) {
+        proMovementTick.waterSince = proMovementTick.waterSince || Date.now();
+        if (Date.now() - proMovementTick.waterSince > 10000 && Date.now() - lastVoidWarpAt > 20000) {
+          lastVoidWarpAt = Date.now();
+          log('movement: paani me 10s se phansa hoon, /spawn bhej raha hoon');
+          doCommand('spawn');
+          proMovementTick.waterSince = 0;
+          return;
+        }
+        if (!proMovementTick.swimUntil || Date.now() > proMovementTick.swimUntil) {
+          proMovementTick.swimUntil = Date.now() + 5000;
+          log('movement: pani me hoon, kinara dhoondh raha hoon');
+        }
+        await swimToward(new Vec3(here.x + 0.5, here.y + 1, here.z + 0.5), 800);
+        return;
+      }
+      proMovementTick.waterSince = 0;
+      if (!proMovementTick.swimUntil || Date.now() > proMovementTick.swimUntil) {
+        proMovementTick.swimUntil = Date.now() + 5000;
+        log('movement: pani me hoon, shift/jump se taira raha hoon');
+      }
+      await swimToward(target, 1200);
+      return;
+    }
+
+    // Hawa me latak gaya (server desync)? Sneak + jump se resync karo.
+    const vy = bot.entity.velocity ? Math.abs(bot.entity.velocity.y || 0) : 0;
+    if (!bot.entity.onGround && vy < 0.03) {
+      airSince = airSince || Date.now();
+      if (Date.now() - airSince > 2500) {
+        log('movement: hawa me atka hua hoon, resync kar raha hoon');
+        try { bot.setControlState('sneak', true); } catch (e) {}
+        await sleep(300);
+        try { bot.setControlState('sneak', false); bot.setControlState('jump', true); } catch (e) {}
+        await sleep(220);
+        try { bot.setControlState('jump', false); } catch (e) {}
+        airSince = 0;
+        return;
+      }
+    } else {
+      airSince = 0;
+    }
 
     // Bot sach me block ke andar hai? Sirf tab jab feet AUR head dono solid ho.
     // (Pehle 0.9/1.7 probe har cheez "inside" maan leta tha aur bot khud ke niche hole khod ke gir jata tha.)
@@ -3322,6 +4563,12 @@ async function proMovementTick() {
     // Recovery sirf tab jab bot kuch kar raha ho (goal ya koi task) — idle bot ko chedna nahi.
     const taskActive = !!(goal || woodBusy || grindMode || tunnelBusy || roomBusy || currentTask);
 
+    // Aage khadda ho to pul bana do (pathfinder gaps se darta hai).
+    if (taskActive && bot.entity.onGround && !bot.targetDigBlock) {
+      const bridged = await tryBridge();
+      if (bridged) return;
+    }
+
     // Fast speed: sprint hamesha on.
     try { if (!bot.controlState.sprint) bot.setControlState('sprint', true); } catch (e) {}
 
@@ -3349,6 +4596,8 @@ async function proMovementTick() {
     if (now - moveSample.at < 1800) return;
     moveSample.at = now;
     moveSample.stuck++;
+    // Pathfinder ko saans lene do — turant goal cancel karna hi "bot hilta nahi" ka reason tha.
+    if (moveSample.stuckSince && now - moveSample.stuckSince < 3200) return;
 
     // Ek 1x1 pillar ke upar khada hai? Pathfinder 5+ block drop refuse karta hai —
     // isliye khud neeche utro. (Yahi wajah thi ki bot hilta hi nahi tha.)
@@ -3379,7 +4628,7 @@ async function proMovementTick() {
       if (drop) {
         log('movement: ledge hai, neeche utar raha hoon');
         try { bot.pathfinder.setGoal(null); } catch (e) {}
-        await walkToward(drop, 900);
+        await walkToward(drop, 900, false);
         await sleep(500);
         return;
       }
@@ -3431,6 +4680,71 @@ async function proMovementTick() {
   }
 }
 
+function stopAutoWork(reason = '') {
+  if (!autoWorkKind && !(grindMode && grindAuto)) return;
+  const kind = autoWorkKind || (grindMode ? `grind-${grindMode}` : 'auto');
+  autoWorkKind = null;
+  autoWorkUntil = 0;
+  if (grindMode && grindAuto) stopGrind();
+  if (woodBusy) stopWood();
+  log(`auto: ${kind} band (${reason})`);
+}
+
+function doAuto(args) {
+  const on = args && typeof args.on === 'boolean' ? args.on : !CONFIG.autoMode;
+  CONFIG.autoMode = on;
+  if (!on) stopAutoWork('owner ne off kiya');
+  else autoWorkCooldownUntil = 0;
+  log(`auto mode ${on ? 'on' : 'off'}`);
+  queueChat(on
+    ? 'Auto mode on: server khali ho to khud grind/mine/gear sambhalunga.'
+    : 'Auto mode off: ab sirf orders par kaam karunga.');
+}
+
+// Server khali ho to bot khud kaam dhoondhe — mob grind, mining, gear, food.
+async function autoWorkTick() {
+  if (!CONFIG.autoMode || !bot || !bot.entity || xpFarmerOn || rotating || connecting) return;
+  if (autoWorkKind && Date.now() > autoWorkUntil) {
+    stopAutoWork('time complete');
+    autoWorkCooldownUntil = Date.now() + 45000;
+    return;
+  }
+  // Koi asli player online hai? Uska kaam priority, auto band.
+  const humans = onlinePlayerNames();
+  if (humans.length) {
+    if (grindMode && grindAuto) stopGrind();
+    if (autoWorkKind) stopAutoWork('player online');
+    return;
+  }
+  if (Date.now() < autoWorkCooldownUntil) return;
+  if (fightActive || gearBusy || grindMode || woodBusy || tunnelBusy || roomBusy || currentTask) return;
+  if (Date.now() - lastAutoWorkAt < 15000) return;
+  lastAutoWorkAt = Date.now();
+
+  // Gear kho gaya? Pehle wapas lao.
+  const woodReady = countLogs() > 0 || countPlanks() >= 5;
+  if (!bestWeapon() || (!findPickaxe() && woodReady)) {
+    log('auto: gear missing, recovery start');
+    await ensureGear(false, { allowRejoin: false });
+    return;
+  }
+  await equipBestWeapon();
+  await equipBestArmor();
+
+  // Bhookh/HP low — pehle khao ya shikaar karo.
+  if ((typeof bot.food === 'number' && bot.food <= 12) || (typeof bot.health === 'number' && bot.health <= 14)) {
+    if (hasFoodItem()) { if (await tryEat()) return; }
+    else if (await huntFood()) return;
+  }
+
+  // Raat ya kam HP: mob grind (XP + loot). Din: mining.
+  const mode = isNight() || bot.health < 14 ? 'mobs' : 'mine';
+  startGrind(mode, bot.entity.position.clone(), mode === 'mobs' ? 20 : 24, { auto: true });
+  autoWorkKind = `grind-${mode}`;
+  autoWorkUntil = Date.now() + (mode === 'mobs' ? 6 : 8) * 60 * 1000;
+  log(`auto: server khali hai, ${mode} grind ${Math.round((autoWorkUntil - Date.now()) / 60000)}m ke liye`);
+}
+
 function startActions() {
   clearTimers();
   lastTick = Date.now();
@@ -3438,13 +4752,17 @@ function startActions() {
   actionTimer = setInterval(() => {
     if (!bot || !bot.entity) return;
     try {
-      const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit'].includes(currentTask.type));
+      if (Date.now() - lastLandmarkScanAt > 45000) recordLandmarks(true);
+      const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || gearBusy || (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit'].includes(currentTask.type));
 
       // Pathfinding ke waqt jump/look interfere karega, sirf arm swing.
       if (busy) {
         bot.swingArm('right');
         return;
       }
+
+      // Xp farmer ko koi anti-afk jump/swing nahi — uska apna shift-loop chalta hai.
+      if (xpFarmerOn) return;
 
       // Small anti-AFK actions: jump in place, swing arm, look around.
       bot.setControlState('jump', true);
@@ -3458,39 +4776,59 @@ function startActions() {
     }
   }, CONFIG.actionInterval);
 
-  // Pro survival loop: auto-armor, auto-eat, auto-defend.
+  // Pro survival loop: auto-armor, auto-eat, auto-defend, flee, food hunt.
   combatTimer = setInterval(() => {
     if (!bot || !bot.entity) return;
     try {
       if (Date.now() - lastArmorAt > 30000) {
         lastArmorAt = Date.now();
         void equipBestArmor();
+        void equipOffhand();
+        const woodReady = countLogs() > 0 || countPlanks() >= 5;
+        if (!bestWeapon() || (!findPickaxe() && woodReady)) void ensureGear();
       }
 
       if ((typeof bot.food === 'number' && bot.food <= 14) || (typeof bot.health === 'number' && bot.health <= 14)) {
         if (Date.now() - lastEatAt > 6000) void tryEat();
       }
 
-      // Task chal raha ho to bhi apni jaan bachao — warna kaam karte karte mar jata hai.
-      const busy = !!grindMode || woodBusy || tunnelBusy || roomBusy || (currentTask && ['come', 'follow', 'goto', 'mine', 'collect', 'attack', 'pvp', 'wood', 'grind-mobs', 'grind-mine', 'grind-farm', 'tunnel', 'roommine', 'deposit'].includes(currentTask.type));
-      const lowHealth = typeof bot.health === 'number' && bot.health <= 16;
-      const nearThreat = lowHealth || !busy;
-      if (nearThreat && Date.now() - lastAutoDefendAt > 8000) {
-        const threat = bot.nearestEntity((e) =>
-          e && e.type === 'mob' && HOSTILE_MOBS.has(e.name) && e.position && e.isValid &&
-          e.position.distanceTo(bot.entity.position) <= 5
-        );
-        if (threat) {
+      // Khana khatam aur bhookh zyada — paas ka janwar shikaar karo.
+      if (typeof bot.food === 'number' && bot.food <= 10 && !hasFoodItem() && !fightActive && Date.now() - lastFoodHuntAt > 20000) {
+        void huntFood();
+      }
+
+      const hp = typeof bot.health === 'number' ? bot.health : 20;
+      const grace = Date.now() < spawnGraceUntil;
+      if (grace) return;
+      const threat = findThreat(hp <= 16 ? 16 : 12);
+      if (threat && !fightActive && (!currentTask || currentTask.type !== 'pvp')) {
+        const dist = threat.position.distanceTo(bot.entity.position);
+        const dangerous = /^(creeper|warden|ravager|ghast|blaze|witch|piglin_brute|breeze)$/.test(threat.name);
+        if (dangerous && dist <= 8) {
+          void fleeFrom(threat, 2800);
+        } else if (hp <= 6 && !hasFoodItem() && dist <= 6) {
+          void fleeFrom(threat, 2400);
+        } else if (dist <= 10 && Date.now() - lastAutoDefendAt > 2500) {
           lastAutoDefendAt = Date.now();
           const id = threat.id;
-          log(`auto-defend: ${threat.name}`);
-          proFight(() => bot.entities[id], { maxMs: 12000, retreatHealth: 8 }).catch(() => {});
+          log(`auto-defend: ${threat.name} (hp ${hp}, ${dist.toFixed(1)}b)`);
+          proFight(() => bot.entities[id], { maxMs: 15000, retreatHealth: 8, anchor: null }).catch(() => {});
         }
+      }
+
+      // Health bahut kam aur koi mob nahi — ghar par safe ho jao.
+      if (hp <= 8 && !findThreat(10) && !fightActive && Date.now() - lastHomeSafeAt > 120000) {
+        void goSafeHome('HP low');
       }
     } catch (e) {
       log('combat timer error:', e.message);
     }
   }, 1500);
+
+  // Auto mode: server khali ho to khud kaam dhoondo.
+  autoWorkTimer = setInterval(() => {
+    void autoWorkTick();
+  }, 30000);
 
   // Pro movement assist timer.
   moveTimer = setInterval(() => {
@@ -3508,6 +4846,51 @@ function startActions() {
       }, 3000);
     }
   }, 30000);
+}
+
+// Spawn/respawn ke baad pro recovery: seed/landmarks load, gear, spawn-camp check.
+function onSpawnPro() {
+  loadSeed();
+  loadLandmarks();
+  fightActive = false;
+  autoWorkCooldownUntil = 0;
+  // Server spawn pe teleport karta hai aur health/food packets thodi der se aate hain.
+  // Is window me low-HP logic chalega to bot bewajah home bhaag jata hai.
+  spawnGraceUntil = Date.now() + 8000;
+  setTimeout(async () => {
+    if (!bot || !bot.entity) return;
+    recordLandmarks(true);
+    regearPending = false;
+
+    // Pehle jaan bachao: spawn par player/mob camp ho to ghar bhaago, gear baad me.
+    const recent = deathHistory.filter((d) => Date.now() - d.at < 240000);
+    const killer = nearestPlayerEntity(12);
+    if (recent.length >= 2 || (killer && typeof bot.health === 'number' && bot.health <= 12)) {
+      log(`spawn: repeat death (${recent.length}) / player paas — escaping spawn first`);
+      await escapeSpawnCamp(killer ? 'player near spawn' : 'repeat death');
+      if (!bot || !bot.entity) return;
+    } else if (isNight() && typeof bot.health === 'number' && bot.health > 0 && bot.health <= 12) {
+      await goSafeHome('night low hp');
+      if (!bot || !bot.entity) return;
+    }
+
+    if (!bestWeapon() || !findPickaxe()) {
+      // Spawn hub par ped/chest nahi hote — pehle ghar jao, wahan gear/chest/trees milte hain.
+      await goSafeHome('gear recovery');
+      if (!bot || !bot.entity) return;
+      if (!bestWeapon() || !findPickaxe()) {
+        await ensureGear(false, { allowRejoin: false });
+      }
+    } else {
+      await equipBestWeapon();
+      await equipBestArmor();
+      await equipOffhand();
+      gearRejoinCount = 0;
+    }
+    if (!bot || !bot.entity) return;
+    // Gear ready hone ke baad purana grind resume karo.
+    if (grindMode) resumeGrind();
+  }, 3200);
 }
 
 function connect() {
@@ -3544,16 +4927,27 @@ function connect() {
     connecting = false;
     rotating = false;
     lastTick = Date.now();
+    // Health/food packets spawn ke turant baad 0 aa sakte hain — false low-HP actions rok do.
+    spawnGraceUntil = Date.now() + 8000;
     loadBiomes();
+    loadTrees();
     recordBiome(true);
+    recordTreesNearby(24);
     const dim = bot.game && bot.game.dimension ? bot.game.dimension : '?';
     log('spawned at', bot.entity && bot.entity.position ? bot.entity.position.toString() : '?', 'dimension=' + dim);
     setupPathfinder();
     startActions();
     startCommandFileWatcher();
+    if (xpFarmerOn) {
+      // Xp farmer mode me rotation/grind/auto-rescue band — bas shift + chalna.
+      void runXpFarmer(++xpFarmerGen);
+      return;
+    }
+    onSpawnPro();
     scheduleRotation();
-    resumeGrind();
-    setTimeout(() => { void autoRescue(); }, 4000);
+    setTimeout(() => {
+      if (bot && bot.entity && !gearBusy && !fightActive && !currentTask) void autoRescue();
+    }, 9000);
   });
 
   bot.on('chat', (username, message) => handleChat(username, message, false));
@@ -3578,6 +4972,13 @@ function connect() {
     const pos = bot && bot.entity ? bot.entity.position.toString() : '?';
     log(`died; respawning (at ${pos}, hp ${bot && bot.health}, food ${bot && bot.food})`);
     if (bot && bot.entity) {
+      deathHistory.push({
+        x: bot.entity.position.x,
+        y: bot.entity.position.y,
+        z: bot.entity.position.z,
+        at: Date.now(),
+      });
+      deathHistory = deathHistory.filter((d) => Date.now() - d.at < 300000).slice(-12);
       const here = bot.entity.position.floored();
       const around = [];
       for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [0, -2, 0]]) {
@@ -3587,17 +4988,15 @@ function connect() {
       log(`death context: around=[${around.join(', ')}] velocity=${bot.entity.velocity ? bot.entity.velocity.toString() : '?'}`);
     }
     fightToken++;
+    fightActive = false;
     woodGen++;
     woodBusy = false;
     currentTask = null;
-    queueChat('Main mar gaya, respawn ho raha hoon...');
+    clearGrindTimer();
+    grindBusy = false;
+    stopAutoWork('death');
+    if (onlinePlayerNames().length) queueChat('Main mar gaya, respawn ho raha hoon...');
     try { bot.respawn(); } catch (e) { log('respawn error:', e.message); }
-    // Spawn point par hi dobara mar na jaye — thoda dur hat jao.
-    setTimeout(() => {
-      if (!bot || !bot.entity) return;
-      log('post-respawn: moving away from spawn point');
-      wanderRandom(12).catch(() => {});
-    }, 4000);
   });
 
   bot.on('kicked', (reason) => {
@@ -3618,12 +5017,18 @@ function connect() {
   bot.on('end', (reason) => {
     log('disconnected:', reason || 'unknown');
     const wasRotating = rotating;
+    const wasRegear = regearPending;
     connecting = false;
     rotating = false;
     clearTimers();
     clearRotationTimer();
     clearGrindTimer();
     grindBusy = false;
+    gearGen++;
+    gearBusy = false;
+    fightActive = false;
+    autoWorkKind = null;
+    autoWorkUntil = 0;
     woodGen++;
     woodBusy = false;
     bot = null;
@@ -3635,8 +5040,8 @@ function connect() {
       reconnectTimer = null;
     }
     scheduleReconnect(
-      wasRotating ? CONFIG.rotationReconnectDelay : CONFIG.reconnectDelay,
-      wasRotating ? 'rotation' : 'disconnected'
+      wasRegear ? 2500 : (wasRotating ? CONFIG.rotationReconnectDelay : CONFIG.reconnectDelay),
+      wasRegear ? 'regear' : (wasRotating ? 'rotation' : 'disconnected')
     );
   });
 }
@@ -3673,6 +5078,8 @@ function acquireLock() {
 (async () => {
   await acquireLock();
   loadState();
+  loadSeed();
+  loadLandmarks();
   GEMINI_KEY = loadGeminiKey();
 
   log('=== Aternos AFK keeper starting ===');
