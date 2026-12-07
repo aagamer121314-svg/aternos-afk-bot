@@ -1,17 +1,17 @@
 {
-  "username": "AyaanXBot4",
+  "username": "AyaanXBot2",
   "botNames": [
     "AyaanXBot1",
     "AyaanXBot2",
     "AyaanXBot3",
     "AyaanXBot4"
   ],
-  "rotationDueAt": 1796595677964,
+  "rotationDueAt": 1796617287874,
   "grind": {
     "mode": "mobs",
-    "x": 610.4419737345395,
-    "y": 69,
-    "z": 1827.3201269606327,
+    "x": 604.3333318846505,
+    "y": 66,
+    "z": 1831.9478983847232,
     "radius": 24
   }
 }
