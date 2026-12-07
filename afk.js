@@ -1405,21 +1405,67 @@ async function unstick() {
   log('unstick: done');
 }
 
-async function gotoGoal(goal, timeoutMs = 10000) {
+async function gotoGoal(goal, timeoutMs = 16000) {
   if (!bot || !bot.pathfinder) throw new Error('pathfinder missing');
+  // Custom timeout pathfinder ke apne thinkTimeout se BADA hona chahiye, warna
+  // A* abhi path soch hi raha hota hai aur hum use cancel kar dete hain.
+  const thinkMs = Number(bot.pathfinder.thinkTimeout) || 5000;
+  timeoutMs = Math.max(Number(timeoutMs) || 0, thinkMs + 5000);
+  const startedAt = Date.now();
   const run = async () => {
     const p = bot.pathfinder.goto(goal);
     p.catch(() => {});
     let timer = null;
+    let guard = null;
+    let abortReject = null;
+    // Pathfinder kabhi "passable" path par jump-jump karta rehta hai par net
+    // progress nahi hota. Goal se doori 8s tak kam na ho to abort karo.
+    const aborted = new Promise((_, reject) => { abortReject = reject; });
+    const gx = Number(goal && goal.x);
+    const gz = Number(goal && goal.z);
+    const hasGoalXZ = Number.isFinite(gx) && Number.isFinite(gz);
+    let lastDist = hasGoalXZ
+      ? Math.hypot(bot.entity.position.x - gx, bot.entity.position.z - gz)
+      : 0;
+    let lastPos = bot.entity.position.clone();
+    let lastProgressAt = Date.now();
+    guard = setInterval(() => {
+      if (!bot || !bot.entity) return;
+      try {
+        if (bot.targetDigBlock || (bot.pathfinder && (bot.pathfinder.isMining() || bot.pathfinder.isBuilding())) || inWaterNow()) {
+          lastPos = bot.entity.position.clone();
+          if (hasGoalXZ) lastDist = Math.hypot(bot.entity.position.x - gx, bot.entity.position.z - gz);
+          lastProgressAt = Date.now();
+          return;
+        }
+        const now = Date.now();
+        if (hasGoalXZ) {
+          const d = Math.hypot(bot.entity.position.x - gx, bot.entity.position.z - gz);
+          if (d < lastDist - 0.35) {
+            lastDist = d;
+            lastProgressAt = now;
+          }
+        } else if (bot.entity.position.distanceTo(lastPos) > 0.4) {
+          lastPos = bot.entity.position.clone();
+          lastProgressAt = now;
+        }
+        if (now - lastProgressAt > 8000) {
+          try { bot.pathfinder.setGoal(null); } catch (e) {}
+          abortReject(new Error('no progress'));
+        }
+      } catch (e) {}
+    }, 500);
     try {
       await Promise.race([
         p,
+        aborted,
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('goto timeout')), timeoutMs);
         }),
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+      if (guard) clearInterval(guard);
     }
   };
 
@@ -1430,8 +1476,15 @@ async function gotoGoal(goal, timeoutMs = 10000) {
     const emsg = String(e && e.message);
     // Recovery ladder apna goal lagata hai — usse aaya abort error nahi, bas move ruk jata hai.
     if (/goal (was )?changed/i.test(emsg)) return false;
+    // No-progress par dobara wahi path try karna bekaar hai — caller ka
+    // walkToward/dig fallback zyada reliable hai.
+    if (/no progress/i.test(emsg)) {
+      log(`goto failed (no progress after ${Math.round((Date.now() - startedAt) / 1000)}s), fallback`);
+      try { bot.pathfinder.setGoal(null); } catch (err) {}
+      return false;
+    }
     if (!/timeout|no path/i.test(emsg)) throw e;
-    log(`goto failed (${e.message}), repath try 2`);
+    log(`goto failed (${e.name || 'Error'}: ${e.message} after ${Math.round((Date.now() - startedAt) / 1000)}s), repath try 2`);
     try { bot.pathfinder.setGoal(null); } catch (err) {}
     // Pehle sirf thoda aage-peeche hilo — khodna nahi, warna surface par hole me gir jata hai.
     if (bot && bot.entity) {
@@ -1610,6 +1663,8 @@ async function ensureGear(manual = false, opts = {}) {
   const gen = ++gearGen;
   const tag = manual ? ' (manual)' : '';
   try {
+    // Crafting grid/cursor me atke items ki wajah se inventory stale ho sakti hai.
+    try { if (typeof bot._syncWindow === 'function') await bot._syncWindow(bot.currentWindow || bot.inventory); } catch (e) {}
     log(`gear: missing weapon/tool${tag}, recovery start`);
     // 1. Kit commands — agar server permission de to best.
     const kits = [CONFIG.botKit, 'tools', 'starter'].filter(Boolean);
@@ -1752,7 +1807,13 @@ async function craftStarterGear(gen) {
       try {
         await gotoGoal(new pathfinderLib.goals.GoalNear(tableBlock.position.x, tableBlock.position.y, tableBlock.position.z, 2), 15000);
       } catch (e) {}
-      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 6 }) || tableBlock;
+      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 5 }) || tableBlock;
+      // Table ab bhi door hai? Use chhod do — door se bot.craft windowOpen timeout
+      // khaata hai. Naya table apne paas bana lenge.
+      if (tableBlock && bot.entity.position.distanceTo(tableBlock.position) > 4.5) {
+        log(`gear craft: table ${Math.round(bot.entity.position.distanceTo(tableBlock.position))}b door hai, naya table bana raha hoon`);
+        tableBlock = null;
+      }
     }
     if (tableBlock) log(`gear craft: existing table @ ${tableBlock.position}`);
 
@@ -1777,8 +1838,33 @@ async function craftStarterGear(gen) {
       if (gen !== gearGen) return false;
       const item = mcData.itemsByName[toolName];
       if (!item) continue;
+      // Har tool 2 sticks khaata hai — pehle se 4 the, sword ke baad 0 ho gaye.
+      if (countSticks() < 2) {
+        const sticksOk = await craftAndVerify('stick', stickItem.id, null, gen, 4);
+        log(`gear craft: extra sticks ${sticksOk ? 'ok' : 'failed'} (${countSticks()})`);
+      }
       const ok = await craftAndVerify(toolName, item.id, tableBlock || null, gen);
       log(`gear craft: ${toolName} ${ok ? 'ok' : 'failed'}, inv=${invSummary()}`);
+    }
+
+    // Second pass: kabhi-kabhi ek tool transient desync se fail ho jata hai
+    // (baaki tools usi table par ban jate hain). Missing zaroori tool dobara try karo.
+    if (!findPickaxe()) {
+      if (countSticks() < 2) await craftAndVerify('stick', mcData.itemsByName.stick.id, null, gen, 4);
+      const item = mcData.itemsByName.wooden_pickaxe;
+      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 4 }) || tableBlock;
+      if (item) {
+        const ok = await craftAndVerify('wooden_pickaxe', item.id, tableBlock || null, gen);
+        log(`gear craft: wooden_pickaxe retry ${ok ? 'ok' : 'failed'}, inv=${invSummary()}`);
+      }
+    }
+    if (!bestWeapon()) {
+      const item = mcData.itemsByName.wooden_sword;
+      tableBlock = bot.findBlock({ matching: (b) => b && b.name === 'crafting_table', maxDistance: 4 }) || tableBlock;
+      if (item) {
+        const ok = await craftAndVerify('wooden_sword', item.id, tableBlock || null, gen);
+        log(`gear craft: wooden_sword retry ${ok ? 'ok' : 'failed'}, inv=${invSummary()}`);
+      }
     }
     const ok = !!(bestWeapon() || findPickaxe());
     log(`gear: emergency craft ${ok ? 'ok' : 'failed'} (${invSummary()})`);
@@ -2590,6 +2676,22 @@ async function autoRescue() {
     ok = await gotoGoal(new pathfinderLib.goals.GoalNear(start.x + 3, start.y, start.z + 3, 1), 8000);
   } catch (e) { ok = false; }
   if (ok || start.distanceTo(bot.entity.position) > 2) return;
+
+  // Pathfinder fail hua, par bot chal sakta hai? Seedha 2s manual walk test.
+  await walkToward(new Vec3(start.x + 3, start.y, start.z + 3), 2000);
+  if (start.distanceTo(bot.entity.position) > 1.5) return;
+
+  // Sach me boxed? Feet+head dono solid ya charo taraf 2-high deewar.
+  const here = bot.entity.position.floored();
+  const feet = bot.blockAt(here);
+  const head = bot.blockAt(here.offset(0, 1, 0));
+  const embedded = feet && head && feet.boundingBox === 'block' && head.boundingBox === 'block';
+  const surrounded = [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dz]) => {
+    const a = bot.blockAt(here.offset(dx, 0, dz));
+    const b = bot.blockAt(here.offset(dx, 1, dz));
+    return a && b && a.boundingBox === 'block' && b.boundingBox === 'block';
+  });
+  if (!embedded && !surrounded) return;
 
   log(`rescue: bot boxed in at ${start.toString()}, digging out`);
   await equipBestTool('pickaxe');
@@ -3414,9 +3516,15 @@ function findNearestTreeLog(maxDist = 64) {
     return !below || !isTreeLogName(below.name);
   });
   const pool = bases.length ? bases : positions;
+  // Sirf apne level ke aas-paas wale base logs lo. Warna upar se trunk kaate
+  // bina, bacha hua top log "naya base" ban jata hai aur bot us tak na pahunch
+  // kar 40s waste karta hai (y=70 wala floating log).
+  const botY = bot.entity.position.y;
+  const reachable = pool.filter((p) => Math.abs(p.y - botY) <= 4);
+  const basePool = reachable.length ? reachable : pool;
   // Pehle leaves wale (asli tree) dhundo, na mile to koi bhi base log chalega.
-  const withLeaves = pool.filter((p) => hasLeavesNear(p));
-  const finalPool = (withLeaves.length ? withLeaves : pool)
+  const withLeaves = basePool.filter((p) => hasLeavesNear(p));
+  const finalPool = (withLeaves.length ? withLeaves : basePool)
     .filter((p) => !isTreeBlacklisted(p));
   finalPool.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
   return finalPool[0] || null;
@@ -3531,6 +3639,9 @@ async function walkToward(target, ms = 3000, allowJump = true) {
     return;
   }
   const end = Date.now() + ms;
+  let stuckMark = bot.entity.position.clone();
+  let stuckAt = Date.now();
+  let digs = 0;
   while (Date.now() < end && bot && bot.entity) {
     try {
       const dx = (target.x + 0.5) - bot.entity.position.x;
@@ -3544,6 +3655,16 @@ async function walkToward(target, ms = 3000, allowJump = true) {
       if (st && (st.stepUp || st.gap)) {
         bot.setControlState('jump', true);
         setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 160);
+      }
+      // Deewar/leaves/fence me atak gaya? Seedha samne ka block kaat ke raasta banao.
+      if (bot.entity.position.distanceTo(stuckMark) > 0.4) {
+        stuckMark = bot.entity.position.clone();
+        stuckAt = Date.now();
+      } else if (Date.now() - stuckAt > 900 && bot.entity.onGround) {
+        stuckAt = Date.now();
+        await clearFrontPocket(1, 2);
+        digs++;
+        if (digs % 3 === 2) await clearFrontPocket(2, 2);
       }
     } catch (e) {}
     await sleep(60);
@@ -3563,13 +3684,15 @@ async function chopLogAt(pos) {
   try {
     if (!inReach()) {
       const { goals } = pathfinderLib;
+      const dTree = bot.entity.position.distanceTo(pos);
+      if (dTree > 6) log(`wood: goto tree base ${pos} (${Math.round(dTree)}b)`);
       // Staged path: pehle 6 block paas, phir 3. Seedha GoalNear(1) bade ilaake me timeout kha jata hai.
       try { await gotoGoal(new goals.GoalNear(pos.x, pos.y, pos.z, 6), 10000); } catch (e) {}
       if (!inReach()) {
         try { await gotoGoal(new goals.GoalNear(pos.x, pos.y, pos.z, 3), 15000); } catch (e) { log('wood chop error:', e.message); }
       }
-      // Path fail ho gaya to seedha tree ki taraf bhaago.
-      if (!inReach()) await walkToward(pos, 2500);
+      // Path fail ho gaya to seedha tree ki taraf bhaago (distance ke hisaab se).
+      if (!inReach()) await walkToward(pos, Math.min(10000, Math.max(2500, Math.round(dTree * 350))));
     }
 
     let block = bot.blockAt(pos);
@@ -3612,11 +3735,11 @@ async function chopLogAt(pos) {
 async function placeBlockNear(itemName) {
   if (!bot || !bot.entity) return null;
 
-  // Agar paas me pehle se crafting table hai to use karo.
+  // Agar paas me pehle se crafting table hai to use karo (reach me ho tabhi).
   if (itemName === 'crafting_table') {
     const existing = bot.findBlock({
       matching: (b) => b && b.name === 'crafting_table',
-      maxDistance: 16,
+      maxDistance: 4,
     });
     if (existing) return existing;
   }
@@ -3668,14 +3791,66 @@ async function placeBlockNear(itemName) {
   return null;
 }
 
+// Mineflayer 4.39 ka known issue: result slot click ke baad updateSlot:0 kabhi
+// fire nahi hota jab output slot khali ho jata hai (exactly-enough ingredients).
+// Click server tak pahunch chuka hota hai — isliye timeout ko hard fail mat maano,
+// window sync karke item/cursor check karo aur grid saaf karo.
+async function syncCraftWindow() {
+  if (!bot || typeof bot._syncWindow !== 'function') return;
+  try {
+    await bot._syncWindow(bot.currentWindow || bot.inventory);
+  } catch (e) {}
+}
+
+async function flushCraftWindows() {
+  if (!bot || !bot.entity) return;
+  const win = bot.currentWindow || bot.inventory;
+  if (!win) return;
+  try { await syncCraftWindow(); } catch (e) {}
+  // Grid me bache ingredients wapas inventory me daalo.
+  const gridEnd = win.type === 'minecraft:crafting' ? 10 : 5;
+  for (let slot = 1; slot < gridEnd; slot++) {
+    if (!win.slots[slot]) continue;
+    try {
+      await Promise.race([bot.clickWindow(slot, 0, 0), sleep(800)]);
+      const empty = win.firstEmptySlotRange(win.inventoryStart, win.inventoryEnd);
+      if (empty !== null) await Promise.race([bot.clickWindow(empty, 0, 0), sleep(800)]);
+    } catch (e) {}
+  }
+  // Cursor par pada crafted item bhi inventory me daalo.
+  if (win.selectedItem) {
+    const empty = win.firstEmptySlotRange(win.inventoryStart, win.inventoryEnd);
+    if (empty !== null) {
+      try { await Promise.race([bot.clickWindow(empty, 0, 0), sleep(800)]); } catch (e) {}
+    }
+  }
+  try { await syncCraftWindow(); } catch (e) {}
+}
+
+async function craftSafe(recipe, count, table) {
+  if (!bot || !bot.entity || !recipe) return false;
+  try {
+    await syncCraftWindow();
+    await bot.craft(recipe, count, table || null);
+    return true;
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    // Sirf crafting-result desync ko success maano. windowOpen/did-not-fire jaise
+    // asli errors chhupao mat, warna 3x20s waste hota hai.
+    if (!/updateSlot:\d+ did not fire within timeout/i.test(msg)) {
+      log('craft error:', msg);
+      return false;
+    }
+    // Desync timeout: click apply ho chuka hota hai, sirf confirmation nahi aayi.
+    await sleep(650);
+    await flushCraftWindows();
+    return true;
+  }
+}
+
 async function craftFirst(recipes, count, table) {
   for (const recipe of recipes || []) {
-    try {
-      await bot.craft(recipe, count, table);
-      return true;
-    } catch (e) {
-      log('craft attempt failed:', e.message);
-    }
+    if (await craftSafe(recipe, count, table)) return true;
   }
   return false;
 }
@@ -3683,6 +3858,10 @@ async function craftFirst(recipes, count, table) {
 // Craft + verify: kabhi-kabhi server desync se craft "pass" hota hai par item nahi aata.
 async function craftAndVerify(itemName, itemId, table, gen, minCount = 1) {
   if (!bot || !bot.entity) return false;
+  if (table && bot.entity.position.distanceTo(table.position) > 4.5) {
+    log(`craft ${itemName}: table ${Math.round(bot.entity.position.distanceTo(table.position))}b door hai, skip`);
+    return false;
+  }
   const have = () => bot
     ? bot.inventory.items().filter((i) => i.name === itemName).reduce((n, i) => n + i.count, 0)
     : 0;
@@ -3692,17 +3871,21 @@ async function craftAndVerify(itemName, itemId, table, gen, minCount = 1) {
     const recipes = bot.recipesFor(itemId, null, 1, table || null);
     if (!recipes.length) return false;
     for (const recipe of recipes) {
-      try {
-        await bot.craft(recipe, 1, table || null);
-      } catch (e) {
-        log(`craft ${itemName} attempt ${attempt} error:`, e.message);
-      }
+      await craftSafe(recipe, 1, table);
       await sleep(450);
       if (!bot || !bot.entity) return false;
-      if (have() >= minCount) {
-        log(`craft ${itemName}: ok (attempt ${attempt}, have ${have()})`);
+      let got = have();
+      if (got < minCount) {
+        // Server update thodi der se aati hai — sync se sach pata karo.
+        await syncCraftWindow();
+        got = have();
+      }
+      if (got >= minCount) {
+        log(`craft ${itemName}: ok (attempt ${attempt}, have ${got})`);
         return true;
       }
+      // Failed attempt ke baad grid/cursor saaf karo, warna agla craft block ho jata hai.
+      await flushCraftWindows();
     }
     log(`craft ${itemName}: verify fail (attempt ${attempt}, have ${have()}), retry`);
   }
@@ -3852,8 +4035,8 @@ async function woodTask(job, args, gen) {
   queueChat(`Chalo ${job.name}, tree dhoond raha hoon...`, job.isWhisper ? job.name : null);
 
   try {
-    // Agar player ne axe drop kiya hai to pehle utha lo.
-    await collectNearbyItems(16);
+    // Agar player ne axe drop kiya hai to pehle utha lo (door wale items skip).
+    await collectNearbyItems(16, true);
     if (gen !== woodGen) return;
 
     let axe = findAxe();
@@ -4040,11 +4223,14 @@ function setupPathfinder() {
     try { if (bot.physics) bot.physics.enabled = true; } catch (e) {}
 
     bot.pathfinder.setMovements(movements);
-    // Zyada soch, kam path-thrash — pathfinder ko poora time do, warna "Took too long to decide path" aata hai.
-    bot.pathfinder.thinkTimeout = 12000;
-    bot.pathfinder.tickTimeout = 80;
+    // 40ms se zyada sochne par physics tick late hota hai aur bot 'stuck' lagta hai.
+    bot.pathfinder.thinkTimeout = 8000;
+    bot.pathfinder.tickTimeout = 40;
+    // Dense forest me A* poora loaded world explore karta tha — radius limit se
+    // jaldi NoPath milta hai aur goto timeout nahi khata.
+    bot.pathfinder.searchRadius = 128;
     pathfinderReady = true;
-    log('pathfinder ready (dig+parkour+pillar escape, 12s think)');
+    log('pathfinder ready (dig+parkour+pillar escape, 8s think)');
   } catch (e) {
     log('pathfinder setup error:', e.message);
   }
@@ -4583,6 +4769,13 @@ async function proMovementTick() {
       return;
     }
 
+    // Pathfinder khud movement manage kar raha hai — uska goal/path chedein mat.
+    // Warna jump/repath//spawn pathfinder se ladte hain aur dono fail hote hain.
+    if (goal) {
+      moveSample = { key: '', at: 0, stuck: 0, stuckSince: 0 };
+      return;
+    }
+
     // Stuck detection: kaunse block me khada hai + kitni der se hil nahi raha.
     // (Pathfinder soch raha ho to bhi keys nahi dabti, isliye keys ka intezaar nahi.)
     const now = Date.now();
@@ -4590,6 +4783,18 @@ async function proMovementTick() {
     if (moveSample.key !== key) {
       moveSample = { key, at: now, stuck: 0, stuckSince: 0 };
       return;
+    }
+    // Pathfinder abhi path soch raha hai (goal set, par path empty) — usko time do.
+    if (goal && bot.pathfinder && !bot.pathfinder.isMoving()) {
+      if (!moveSample.thinkSince) moveSample.thinkSince = now;
+      if (now - moveSample.thinkSince < 15000) {
+        moveSample.at = now;
+        moveSample.stuck = 0;
+        moveSample.stuckSince = 0;
+        return;
+      }
+    } else {
+      moveSample.thinkSince = 0;
     }
     moveSample.stuck = moveSample.stuck || 0;
     if (!moveSample.stuckSince) moveSample.stuckSince = now;
