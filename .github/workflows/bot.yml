@@ -1,8 +1,8 @@
 name: afk-bot
 
 # 24/7 Aternos AFK bot on GitHub Actions (public repo = free minutes).
-# Har job max 6h chalti hai; 4 jobs chain me ~22h40m cover karte hain.
-# Cron 6h pe naya run queue karta hai; concurrency purane run ke baad naya start karta hai.
+# Ek job max 6h chalti hai; cron 6h pe naya run queue karta hai aur concurrency
+# purane run ke baad hi naya start karta hai, to bot practically 24/7 online rehta hai.
 
 on:
   schedule:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       max_minutes:
-        description: 'Bot kitne minute chale (test ke liye 3)'
+        description: 'Bot kitne minute chale (real: 340, test: 3)'
         required: false
         default: '340'
       bot_names:
@@ -18,7 +18,7 @@ on:
         required: false
         default: ''
       slots:
-        description: 'Jobs JSON (test ke liye [1], real ke liye [1,2,3,4])'
+        description: 'Jobs JSON (test: [1], real: [1,2,3,4])'
         required: false
         default: '[1,2,3,4]'
 
@@ -51,10 +51,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
       - name: Install deps
-        run: npm ci --omit=dev
+        run: npm ci --omit=dev || npm install --omit=dev
 
       - name: Run bot
         env:
@@ -72,7 +71,7 @@ jobs:
         run: |
           git config user.name "AyaanXBot"
           git config user.email "bot@users.noreply.github.com"
-          for f in state.json biomes.json; do
+          for f in state.json biomes.json trees.json seed.txt landmarks.json; do
             if [ -f "$f" ]; then git add -f "$f"; fi
           done
           if git diff --cached --quiet; then
