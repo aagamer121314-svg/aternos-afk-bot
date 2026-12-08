@@ -198,6 +198,91 @@ let xpHomeFailedAt = 0;
 let farmerAttackAt = 0;
 let lastServerTeleportAt = 0;
 
+// ===== Build protection: player ke banaye/rakhe blocks kabhi na toote =====
+const protectedBlocks = new Set();
+const protectedAreas = [];
+const BUILD_BLOCK_RE = new RegExp(
+  [
+    '_planks$', '_stairs$', '_slab$', '_fence$', '_fence_gate$', '_door$', '_trapdoor$', '_wall$',
+    '_bricks?$', '_bricks_', '_tiles$', '^polished_', '^chiseled_', '^cut_', '^smooth_',
+    '^glass$', '^glass_pane$', '^tinted_glass$', '_stained_glass', '^wool$', '_wool$',
+    '_concrete$', '_concrete_powder$', '_terracotta$', '_glazed_terracotta$', '_carpet$',
+    '^bricks$', '^mossy_', '^cobblestone$', '^cobblestone_',
+    '^bookshelf$', '^crafting_table$', '^furnace$', '^blast_furnace$', '^smoker$',
+    '^chest$', '^trapped_chest$', '^barrel$', '^ender_chest$',
+    '^torch$', '^wall_torch$', '^lantern$', '^soul_lantern$',
+    '^anvil$', '^chipped_anvil$', '^damaged_anvil$', '^enchanting_table$', '^beacon$',
+    '^iron_bars$', '^chain$', '^ladder$', '^rail$', '^powered_rail$', '^detector_rail$', '^activator_rail$',
+    '^quartz', '^purpur', '^prismarine', '^dark_prismarine$', '^sea_lantern$', '^glowstone$', '^shroomlight$',
+    '^copper_', '^oxidized_', '^weathered_', '^exposed_', '^redstone_', '^repeater$', '^comparator$',
+    '^observer$', '^piston$', '^sticky_piston$', '^hopper$', '^dropper$', '^dispenser$',
+    '^note_block$', '^jukebox$', '^target$', '^daylight_detector$', '^scaffolding$',
+    '^stonecutter$', '^smithing_table$', '^cartography_table$', '^fletching_table$', '^loom$',
+    '^composter$', '^lectern$', '^brewing_stand$', '^cauldron$', '^water_cauldron$', '^lava_cauldron$',
+    '^powder_snow_cauldron$', '^bed$', '_bed$', '_sign$', '_banner$', '_head$', '_skull$',
+  ].join('|'),
+  'i'
+);
+
+function isBuildBlockName(name) {
+  return !!name && BUILD_BLOCK_RE.test(name);
+}
+
+function posKey(p) {
+  return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+}
+
+function protectArea(x, y, z, rx = 12, ry = 8, rz = 12, label = '') {
+  protectedAreas.push({
+    minX: Math.floor(x - rx), maxX: Math.floor(x + rx),
+    minY: Math.floor(y - ry), maxY: Math.floor(y + ry),
+    minZ: Math.floor(z - rz), maxZ: Math.floor(z + rz),
+    label,
+  });
+  while (protectedAreas.length > 40) protectedAreas.shift();
+}
+
+function isProtectedPos(p) {
+  if (!p) return false;
+  if (protectedBlocks.has(posKey(p))) return true;
+  for (const a of protectedAreas) {
+    if (p.x >= a.minX && p.x <= a.maxX && p.y >= a.minY && p.y <= a.maxY && p.z >= a.minZ && p.z <= a.maxZ) return true;
+  }
+  return false;
+}
+
+function startBuildProtector() {
+  if (!bot || bot._buildProtectorStarted) return;
+  bot._buildProtectorStarted = true;
+  // XP farm ka area hamesha protected (owner ka build hai).
+  protectArea(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 14, 12, 14, 'xp-farm');
+  bot.on('blockUpdate', (oldBlock, newBlock) => {
+    try {
+      if (!oldBlock || !newBlock) return;
+      if (newBlock.name === oldBlock.name) return;
+      if (!newBlock.position) return;
+      if (/^(air|cave_air|void_air|water|flowing_water|lava|flowing_lava|fire|soul_fire)$/i.test(newBlock.name)) return;
+      if (!isBuildBlockName(newBlock.name) && /^(air|cave_air|void_air|water|flowing_water|lava|flowing_lava|fire|soul_fire|snow|snow_layer|ice|frosted_ice|.*_leaves|.*_sapling|short_grass|tall_grass|fern|large_fern|dead_bush|vine|glow_lichen|seagrass|tall_seagrass|kelp|wheat|carrots|potatoes|beetroots|.*_stem|sweet_berry_bush|bamboo|sugar_cane|cactus|.*_flower|dandelion|poppy|blue_orchid|allium|azure_bluet|oxeye_daisy|cornflower|lily_of_the_valley|wither_rose|torchflower|pink_petals|spore_blossom|big_dripleaf|small_dripleaf|cave_vines|.*_coral|.*_coral_fan|sea_pickle|.*_mushroom|brown_mushroom_block|red_mushroom_block|sculk|sculk_vein|sculk_sensor|sculk_catalyst|sculk_shrieker|amethyst_cluster|.*_bud|pointed_dripstone|dripstone_block)$/i.test(newBlock.name)) {
+        return;
+      }
+      // Sirf tab record karo jab koi asli player paas me ho (bot khud place kare to nahi).
+      const byPlayer = Object.values(bot.players || {}).some((pl) => {
+        if (!pl || !pl.username || pl.username === bot.username) return false;
+        const e = pl.entity;
+        return e && e.position && e.position.distanceTo(newBlock.position) < 10;
+      });
+      if (!byPlayer) return;
+      protectedBlocks.add(posKey(newBlock.position));
+      if (protectedBlocks.size > 4000) {
+        const first = protectedBlocks.values().next().value;
+        if (first) protectedBlocks.delete(first);
+      }
+    } catch (e) {}
+  });
+  log(`build protection ON: ${protectedAreas.length} area, player-placed blocks protected`);
+}
+
+
 // Pro survival state
 let worldSeed = '';
 let landmarks = {};
@@ -1248,6 +1333,7 @@ function doMine(blockName) {
         for (const off of [0, 1]) {
           const b = bot.blockAt(pos.offset(0, off, 0));
           if (!b || !ids.has(b.type)) continue;
+          if (isProtectedPos(b.position) || isBuildBlockName(b.name)) continue;
           try {
             if (!isPlantBlock(b.name)) await equipBestTool('pickaxe');
             await bot.dig(b);
@@ -1463,7 +1549,8 @@ async function unstick() {
         const p = bot.entity.position.floored();
         for (const dy of [1, 2]) {
           const b = bot.blockAt(p.offset(0, dy, 0));
-          if (b && b.boundingBox === 'block' && b.diggable) await bot.dig(b);
+          if (b && b.boundingBox === 'block' && b.diggable && !xpFarmerOn &&
+              !isProtectedPos(b.position) && !isBuildBlockName(b.name)) await bot.dig(b);
         }
       } catch (e) {}
     }
@@ -2457,6 +2544,7 @@ async function grindTunnelStep() {
     if (!b || b.boundingBox !== 'block') continue;
     if (!b.diggable) continue;
     if (/lava|water/.test(b.name)) continue;
+    if (isProtectedPos(b.position) || isBuildBlockName(b.name)) continue;
     const below = bot.blockAt(pos.offset(0, -1, 0));
     if (below && /lava/.test(below.name)) continue;
     try {
@@ -2514,7 +2602,7 @@ async function grindMineOnce() {
   try {
     await gotoGoal(new pathfinderLib.goals.GoalNear(pos.x, pos.y, pos.z, 1), 15000);
     const current = bot.blockAt(pos);
-    if (current && current.name === block.name) {
+    if (current && current.name === block.name && !isProtectedPos(current.position) && !isBuildBlockName(current.name)) {
       await equipBestTool('pickaxe');
       await bot.dig(current);
       grindStats.mined++;
@@ -2554,6 +2642,7 @@ async function grindFarmOnce() {
       await gotoGoal(new pathfinderLib.goals.GoalNear(pos.x, pos.y, pos.z, 1), 15000);
       const current = bot.blockAt(pos);
       if (!current || CROPS[current.name] == null || current.metadata < CROPS[current.name]) continue;
+      if (isProtectedPos(current.position) || isBuildBlockName(current.name)) continue;
 
       await bot.dig(current);
       grindStats.harvested++;
@@ -2616,6 +2705,8 @@ function stopAreaMine() {
 
 function canDigBlock(b) {
   if (!b || b.boundingBox !== 'block' || !b.diggable) return false;
+  if (isProtectedPos(b.position)) return false;
+  if (isBuildBlockName(b.name)) return false;
   return !/bedrock|obsidian|lava|water|chest|barrel|furnace|crafting_table|torch|sign|ladder|glass|door|_bed$|shulker/.test(b.name);
 }
 
@@ -2745,7 +2836,8 @@ async function pillarUp(targetY) {
     if (!below || below.boundingBox !== 'block') { log('surface: niche zameen nahi mili, stop'); return false; }
 
     const head2 = bot.blockAt(feet.offset(0, 2, 0));
-    if (head2 && head2.boundingBox === 'block' && head2.diggable) {
+    if (head2 && head2.boundingBox === 'block' && head2.diggable &&
+        !isProtectedPos(head2.position) && !isBuildBlockName(head2.name)) {
       try { await bot.dig(head2); } catch (e) {}
     }
 
@@ -3577,6 +3669,7 @@ async function startXpFarmer() {
   stopGrind();
   stopWood();
   clearRotationTimer();
+  try { if (bot && bot.pathfinder && bot.pathfinder.movements) bot.pathfinder.movements.canDig = false; } catch (e) {}
   currentTask = { type: 'xp-farmer', startedAt: Date.now() };
   if (bot && bot.username && bot.username !== XP_FARMER.name) {
     CONFIG.username = XP_FARMER.name;
@@ -3599,6 +3692,7 @@ function stopXpFarmer() {
   xpFarmerOn = false;
   xpFarmerGen++;
   currentTask = null;
+  try { if (bot && bot.pathfinder && bot.pathfinder.movements) bot.pathfinder.movements.canDig = true; } catch (e) {}
   clearMoveControls();
   CONFIG.username = CONFIG.botNames[0];
   saveState();
@@ -3964,6 +4058,10 @@ async function chopLogAt(pos) {
       const b = bot.blockAt(pos.offset(0, i, 0));
       if (!b || !isTreeLogName(b.name)) break;
       if (b.position.distanceTo(eye) > 4.2) break;
+      if (isProtectedPos(b.position)) {
+        log(`wood: ${b.name} player-placed/build area ka hai, nahi kata (${posKey(b.position)})`);
+        break;
+      }
       try {
         await bot.dig(b);
         chopped++;
@@ -4452,7 +4550,8 @@ function setupPathfinder() {
 
     // Pro movement: sprint + parkour, safe drops, zaroorat par khud khod ke nikalna.
     // canDig=true matlab deewar/hole me phansa to pathfinder khud rasta bana lega.
-    movements.canDig = true;
+    // Xp farmer me digging bilkul band — owner ka farm/build safe.
+    movements.canDig = !xpFarmerOn;
     movements.digCost = 40;
     movements.allow1by1towers = true;
     movements.allowParkour = true;
@@ -4478,6 +4577,16 @@ function setupPathfinder() {
     for (const name of ['cactus', 'magma_block', 'sweet_berry_bush', 'powder_snow', 'lava', 'fire', 'campfire', 'soul_campfire']) {
       if (byName[name]) movements.blocksToAvoid.add(byName[name].id);
     }
+
+    // Build protection: player ke banaye blocks pathfinder kabhi na tode.
+    for (const name of Object.keys(byName)) {
+      if (isBuildBlockName(name)) movements.blocksCantBreak.add(byName[name].id);
+    }
+    // Player-placed blocks aur home/farm areas ke andar breaking band.
+    movements.exclusionAreasBreak.push((block) => {
+      if (!block || !block.position) return 0;
+      return isProtectedPos(block.position) ? 1000 : 0;
+    });
     // Physics/gurhutv on hona chahiye — warna bot hawa me latak jata hai.
     try { if (bot.physics) bot.physics.enabled = true; } catch (e) {}
 
@@ -4696,6 +4805,8 @@ function startCommandFileWatcher() {
 // Jis taraf bot dekh raha hai us taraf ka block tod ke rasta kholo.
 async function digAhead() {
   if (!bot || !bot.entity) return false;
+  // Xp farmer mode me kuch bhi na toda jaye — farm/build safe rahe.
+  if (xpFarmerOn) return false;
   const p = bot.entity.position.floored();
   const yaw = bot.entity.yaw || 0;
   const dx = Math.round(-Math.sin(yaw));
@@ -4707,6 +4818,10 @@ async function digAhead() {
     const b = bot.blockAt(new Vec3(p.x + dx, p.y + dy, p.z + dz));
     if (!b || b.boundingBox !== 'block' || !b.diggable) continue;
     if (/bedrock|obsidian|water|lava/.test(b.name)) continue;
+    if (isProtectedPos(b.position) || isBuildBlockName(b.name)) {
+      log(`movement: ${b.name} build ka hai, nahi toda (${posKey(b.position)})`);
+      continue;
+    }
     try {
       await bot.dig(b);
       dug = true;
@@ -4745,6 +4860,10 @@ async function clearBlocksAt(pos, height) {
     const b = bot.blockAt(pos.offset(0, dy, 0));
     if (!b || b.boundingBox !== 'block' || !b.diggable) continue;
     if (/bedrock|obsidian|lava|water/.test(b.name)) continue;
+    if (isProtectedPos(b.position) || isBuildBlockName(b.name)) {
+      log(`movement: ${b.name} build ka hai, nahi toda (${posKey(b.position)})`);
+      continue;
+    }
 
     // Aas-paas lava ho to ye block na todo — warna lava nikal ke bot mar jata hai.
     const nearLava = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].some(([ax, ay, az]) => {
@@ -4764,6 +4883,7 @@ async function clearBlocksAt(pos, height) {
 // Samne ki deewar me depth tak 3-high raasta kholo.
 async function clearFrontPocket(depth, height) {
   if (!bot || !bot.entity) return 0;
+  if (xpFarmerOn) return 0;
   const p = bot.entity.position.floored();
   const yaw = bot.entity.yaw || 0;
   let dx = Math.round(-Math.sin(yaw));
@@ -4925,7 +5045,7 @@ async function proMovementTick() {
     // Bot sach me block ke andar hai? Sirf tab jab feet AUR head dono solid ho.
     // (Pehle 0.9/1.7 probe har cheez "inside" maan leta tha aur bot khud ke niche hole khod ke gir jata tha.)
     const insideSolid = feet && head && feet.boundingBox === 'block' && head.boundingBox === 'block';
-    const safeToDig = feet && feet.diggable && /^(stone|cobblestone|deepslate|dirt|grass_block|sand|gravel|netherrack|andesite|diorite|granite|tuff|calcite|coal_ore|iron_ore|copper_ore|deepslate_.*)$/.test(feet.name);
+    const safeToDig = feet && feet.diggable && !xpFarmerOn && !isProtectedPos(feet.position) && !isBuildBlockName(feet.name) && /^(stone|cobblestone|deepslate|dirt|grass_block|sand|gravel|netherrack|andesite|diorite|granite|tuff|calcite|coal_ore|iron_ore|copper_ore|deepslate_.*)$/.test(feet.name);
     if (insideSolid && safeToDig) {
       log(`movement: embedded in ${feet.name}, digging out`);
       try {
@@ -4985,8 +5105,8 @@ async function proMovementTick() {
         proMovementTick.waterTries = (proMovementTick.waterTries || 0) + 1;
         const wall = bot.blockAt(here.offset(dx, 0, dz));
         const headWall = bot.blockAt(here.offset(dx, 1, dz));
-        try { if (headWall && headWall.boundingBox === 'block' && headWall.diggable) await bot.dig(headWall); } catch (e) {}
-        try { if (wall && wall.boundingBox === 'block' && wall.diggable) await bot.dig(wall); } catch (e) {}
+        try { if (headWall && headWall.boundingBox === 'block' && headWall.diggable && !isProtectedPos(headWall.position) && !isBuildBlockName(headWall.name)) await bot.dig(headWall); } catch (e) {}
+        try { if (wall && wall.boundingBox === 'block' && wall.diggable && !isProtectedPos(wall.position) && !isBuildBlockName(wall.name)) await bot.dig(wall); } catch (e) {}
 
         const target = new Vec3(here.x + dx + 0.5, here.y, here.z + dz + 0.5);
         try { await bot.lookAt(target, true); } catch (e) {}
@@ -5565,6 +5685,7 @@ function connect() {
     const dim = bot.game && bot.game.dimension ? bot.game.dimension : '?';
     log('spawned at', bot.entity && bot.entity.position ? bot.entity.position.toString() : '?', 'dimension=' + dim);
     ownerJoinedAt = Date.now();
+    startBuildProtector();
     setupPathfinder();
     startActions();
     startCommandFileWatcher();
@@ -5590,6 +5711,8 @@ function connect() {
     clearMoveControls();
     if (bot && bot.entity) {
       bot.entity.velocity = new Vec3(0, 0, 0);
+      // Jahan bhi server ne bheja (/home, /tp, spawn) wahan ke aas-paas build safe rakho.
+      protectArea(bot.entity.position.x, bot.entity.position.y, bot.entity.position.z, 6, 4, 6, 'teleport');
     }
     if (xpFarmerOn) setTimeout(() => askSetFarmerHome(), 1500);
   });
