@@ -232,14 +232,23 @@ function posKey(p) {
   return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
 }
 
-function protectArea(x, y, z, rx = 12, ry = 8, rz = 12, label = '') {
+function protectArea(x, y, z, rx = 12, ry = 8, rz = 12, label = '', permanent = false) {
+  const key = `${label}:${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+  if (protectedAreas.some((a) => a.key === key)) return;
   protectedAreas.push({
+    key,
+    permanent,
     minX: Math.floor(x - rx), maxX: Math.floor(x + rx),
     minY: Math.floor(y - ry), maxY: Math.floor(y + ry),
     minZ: Math.floor(z - rz), maxZ: Math.floor(z + rz),
     label,
   });
-  while (protectedAreas.length > 40) protectedAreas.shift();
+  // Purani temporary areas nikaalo, permanent (xp farm) kabhi na hato.
+  while (protectedAreas.length > 40) {
+    const idx = protectedAreas.findIndex((a) => !a.permanent);
+    if (idx === -1) break;
+    protectedAreas.splice(idx, 1);
+  }
 }
 
 function isProtectedPos(p) {
@@ -282,7 +291,7 @@ function startBuildProtector() {
   if (!bot || bot._buildProtectorStarted) return;
   bot._buildProtectorStarted = true;
   // XP farm ka area hamesha protected (owner ka build hai).
-  protectArea(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 14, 12, 14, 'xp-farm');
+  protectArea(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 14, 12, 14, 'xp-farm', true);
   bot.on('blockUpdate', (oldBlock, newBlock) => {
     try {
       if (!oldBlock || !newBlock) return;
