@@ -25,7 +25,12 @@ const DEFAULT_SEED = '-5930708049228607585';
 const XP_FARMER = { name: 'XpFarmer', x: 703.697, y: 19, z: 1717.49 };
 // Owner gate: XpFarmer sirf tab game me aaye jab AyaanXDeathh online ho, warna bahar rahe.
 const OWNER_GATE_NAME = 'AyaanXDeathh';
-const OWNER_POLL_MS = 45000;
+const OWNER_GATE_NAMES = ['ayaanxdeathh', 'ayaanwarrior0'];
+const OWNER_POLL_MS = 15000;
+
+function isOwnerGateName(name) {
+  return !!name && OWNER_GATE_NAMES.includes(String(name).toLowerCase());
+}
 
 const CONFIG = {
   host: 'LoLSmpReunited.aternos.me',
@@ -5580,15 +5585,14 @@ function pingServerPlayers() {
 // Game ke andar player list se owner check (leave karne ke liye).
 function ownerInGame() {
   if (!bot || !bot.players) return false;
-  const want = OWNER_GATE_NAME.toLowerCase();
-  return Object.keys(bot.players).some((n) => n.toLowerCase() === want);
+  return Object.keys(bot.players).some(isOwnerGateName);
 }
 
 async function ownerSeenOnServer() {
   const info = await pingServerPlayers();
   if (info === 'noping') return true; // check hi nahi kar sakte — purana behaviour
   if (!info) return false; // server band/sleep — owner bhi join nahi kar sakta
-  return info.names.includes(OWNER_GATE_NAME.toLowerCase());
+  return info.names.some(isOwnerGateName);
 }
 
 // Farmer mode me join se pehle owner ka intezaar.
@@ -5652,7 +5656,7 @@ function startOwnerWatcher() {
     try {
       bot.quit('owner-offline');
     } catch (e) {}
-  }, 20000);
+  }, 10000);
 }
 
 function connect() {
@@ -5768,6 +5772,21 @@ function connect() {
 
   bot.on('chat', (username, message) => handleChat(username, message, false));
   bot.on('whisper', (username, message) => handleChat(username, message, true));
+
+  // Owner ne leave kiya to farmer ko turant bahar karo (20s watcher ka wait nahi).
+  bot.on('playerLeave', (player) => {
+    try {
+      if (!xpFarmerOn || !player || !player.username) return;
+      if (!isOwnerGateName(player.username)) return;
+      log(`owner gate: ${OWNER_GATE_NAME} ne leave kiya — farmer abhi leave kar raha hoon`);
+      clearMoveControls();
+      xpFarmerGen++;
+      setTimeout(() => {
+        if (!xpFarmerOn || ownerInGame()) return;
+        try { if (bot) bot.quit('owner-offline'); } catch (e) {}
+      }, 1200);
+    } catch (e) {}
+  });
 
   // /sethome /home ke server jawab log karo (farmer ko debug karna aasan ho).
   bot.on('message', (m) => {
