@@ -196,6 +196,7 @@ let xpHomeAskedAt = 0;
 let xpHomeSetAt = 0;
 let xpHomeFailedAt = 0;
 let farmerAttackAt = 0;
+let lastServerTeleportAt = 0;
 
 // Pro survival state
 let worldSeed = '';
@@ -3884,10 +3885,13 @@ async function walkToward(target, ms = 3000, allowJump = true) {
     return;
   }
   const end = Date.now() + ms;
+  const teleportAt = lastServerTeleportAt;
   let stuckMark = bot.entity.position.clone();
   let stuckAt = Date.now();
   let digs = 0;
   while (Date.now() < end && bot && bot.entity) {
+    // Server ne beech me teleport kar diya (/tp, /home) — purani walk rok do.
+    if (lastServerTeleportAt !== teleportAt) break;
     try {
       const dx = (target.x + 0.5) - bot.entity.position.x;
       const dz = (target.z + 0.5) - bot.entity.position.z;
@@ -5581,6 +5585,7 @@ function connect() {
   // Server ne khud teleport kiya (/tp, /home, respawn) — pathfinder purane goal
   // ki taraf wapas na bhage, warna spot par aaya bot chala jata hai.
   bot.on('forcedMove', () => {
+    lastServerTeleportAt = Date.now();
     try { if (bot && bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
     clearMoveControls();
     if (bot && bot.entity) {
