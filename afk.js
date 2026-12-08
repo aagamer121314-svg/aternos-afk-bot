@@ -251,6 +251,33 @@ function isProtectedPos(p) {
   return false;
 }
 
+// Purane builds bhi pehchano: chest/bed/crafting table ke aas-paas base hota hai.
+// Wahan 10 block radius tak kuch na tode — chahe block natural dikhe.
+let baseScanTimer = null;
+
+function scanForBases() {
+  if (!bot || !bot.entity || !bot.registry) return;
+  try {
+    const ids = [];
+    for (const [name, def] of Object.entries(bot.registry.blocksByName || {})) {
+      if (!def) continue;
+      if (/^(chest|trapped_chest|barrel|ender_chest|furnace|blast_furnace|smoker|crafting_table|enchanting_table|anvil|chipped_anvil|damaged_anvil|beacon|lectern|brewing_stand|stonecutter|smithing_table|cartography_table|fletching_table|loom|composter)$/.test(name) || /_bed$/.test(name) || /_sign$/.test(name)) {
+        ids.push(def.id);
+      }
+    }
+    if (!ids.length) return;
+    const found = bot.findBlocks({ matching: ids, maxDistance: 20, count: 12 });
+    let added = 0;
+    for (const p of found) {
+      const b = bot.blockAt(p);
+      if (!b) continue;
+      protectArea(p.x, p.y, p.z, 10, 6, 10, 'base:' + b.name);
+      added++;
+    }
+    if (added) log(`build protection: ${added} base markers ke aas-paas build safe`);
+  } catch (e) {}
+}
+
 function startBuildProtector() {
   if (!bot || bot._buildProtectorStarted) return;
   bot._buildProtectorStarted = true;
@@ -280,6 +307,9 @@ function startBuildProtector() {
     } catch (e) {}
   });
   log(`build protection ON: ${protectedAreas.length} area, player-placed blocks protected`);
+  if (baseScanTimer) { try { clearInterval(baseScanTimer); } catch (e) {} }
+  setTimeout(() => scanForBases(), 5000);
+  baseScanTimer = setInterval(() => scanForBases(), 90000);
 }
 
 
