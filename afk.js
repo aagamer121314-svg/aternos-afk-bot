@@ -2555,6 +2555,7 @@ async function maybePlaceTorch() {
   if (!torch) return;
   const ground = bot.blockAt(p.offset(0, -1, 0));
   if (!ground || ground.boundingBox !== 'block') return;
+  if (isProtectedPos(p)) return; // owner ke build ke andar torch nahi
   try {
     await bot.equip(torch, 'hand');
     await bot.placeBlock(ground, new Vec3(0, 1, 0));
@@ -2879,6 +2880,8 @@ async function pillarUp(targetY) {
         !isProtectedPos(head2.position) && !isBuildBlockName(head2.name)) {
       try { await bot.dig(head2); } catch (e) {}
     }
+    // Owner ke build par block rakh ke upar nahi chadhna.
+    if (isProtectedPos(feet)) { log('surface: protected build par block nahi rakhta, pillar stop'); return false; }
 
     try {
       bot.setControlState('jump', true);
@@ -4161,6 +4164,7 @@ async function placeBlockNear(itemName) {
       Math.abs(e.position.y - targetPos.y) < 1.5
     );
     if (blocked) continue;
+    if (isProtectedPos(targetPos)) continue; // owner ke build par block nahi
 
     try {
       await bot.lookAt(center.offset(0, 0.5, 0), true);
@@ -4626,6 +4630,11 @@ function setupPathfinder() {
       if (!block || !block.position) return 0;
       return isProtectedPos(block.position) ? 1000 : 0;
     });
+    // Build par block rakhna bhi band (scaffold/pillar se build kharab na ho).
+    movements.exclusionAreasPlace.push((block) => {
+      if (!block || !block.position) return 0;
+      return isProtectedPos(block.position) ? 1000 : 0;
+    });
     // Physics/gurhutv on hona chahiye — warna bot hawa me latak jata hai.
     try { if (bot.physics) bot.physics.enabled = true; } catch (e) {}
 
@@ -4990,6 +4999,7 @@ async function tryBridge() {
   if (ahead.boundingBox !== 'empty' || aheadHead.boundingBox !== 'empty') return false;
   if (aheadDown.boundingBox !== 'empty') return false;
   if (/water|lava/.test(ahead.name) || /water|lava/.test(aheadDown.name)) return false;
+  if (isProtectedPos(p.offset(dx, -1, dz))) return false; // owner ke build se chipka block nahi
   lastBridgeAt = Date.now();
   try {
     await bot.equip(block, 'hand');
