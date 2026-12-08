@@ -191,6 +191,11 @@ let ownerPollBusy = false;
 let ownerLastLogAt = 0;
 let mcPingLib = null;
 let xpFarmerGen = 0;
+let xpHomeReady = false;      // spot par /sethome ho chuka hai
+let xpHomeAskedAt = 0;
+let xpHomeSetAt = 0;
+let xpHomeFailedAt = 0;
+let farmerAttackAt = 0;
 
 // Pro survival state
 let worldSeed = '';
@@ -291,6 +296,7 @@ function loadState() {
   if (s && typeof s === 'object') {
     if (Number.isFinite(s.rotationDueAt)) savedRotationDueAt = s.rotationDueAt;
     if (s.xpFarmer === true) xpFarmerOn = true;
+    if (s.xpHomeReady === true) xpHomeReady = true;
     if (s.grind && ['mobs', 'mine', 'farm'].includes(s.grind.mode)) {
       grindMode = s.grind.mode;
       grindRadius = Number(s.grind.radius) || 24;
@@ -327,6 +333,7 @@ function saveState() {
       username: CONFIG.username,
       botNames: CONFIG.botNames,
       xpFarmer: xpFarmerOn,
+      xpHomeReady,
       rotationDueAt: rotationDueAt || savedRotationDueAt || 0,
       grind: grindMode ? {
         mode: grindMode,
@@ -3385,7 +3392,24 @@ async function marchTo(target, gen) {
   while (gen === xpFarmerGen && xpFarmerOn && bot && bot.entity) {
     const p = bot.entity.position;
     const d = Math.hypot(target.x - p.x, target.z - p.z);
-    if (d < 3) return true;
+    const dy = Math.abs(target.y - p.y);
+    if (d < 3 && dy < 2.5) return true;
+    // Spot ke bilkul upar/neeche khada hoon — seedha y tak rasta dhoondo.
+    if (d < 3 && dy >= 2.5) {
+      if (ensurePathfinder()) {
+        try {
+          const okY = await gotoGoal(new pathfinderLib.goals.GoalNear(target.x, target.y, target.z, 2), 45000);
+          if (okY && Math.abs(bot.entity.position.y - target.y) < 2.5) return true;
+        } catch (e) {}
+      }
+      if (!marchTo.askedTpAt || Date.now() - marchTo.askedTpAt > 300000) {
+        marchTo.askedTpAt = Date.now();
+        log(`xp farmer: spot ke ${Math.round(dy)}y ${p.y > target.y ? 'upar' : 'neeche'} hoon, rasta nahi mila — owner se /tp maang raha hoon`);
+        queueChat(`Ayaan bhai, ${XP_FARMER.name} ko ${Math.round(XP_FARMER.x)} ${Math.round(XP_FARMER.y)} ${Math.round(XP_FARMER.z)} par /tp kar do — neeche jaane ka rasta nahi mil raha.`);
+      }
+      await sleep(4000);
+      continue;
+    }
     const step = Math.min(44, d);
     const t = new Vec3(p.x + ((target.x - p.x) / d) * step, p.y, p.z + ((target.z - p.z) / d) * step);
     let ok = false;
@@ -3411,17 +3435,68 @@ async function marchTo(target, gen) {
   return false;
 }
 
+function atFarmerSpot(pos, h = 2.5, v = 2.5) {
+  if (!pos) return false;
+  return Math.hypot(pos.x - XP_FARMER.x, pos.z - XP_FARMER.z) <= h && Math.abs(pos.y - XP_FARMER.y) <= v;
+}
+
+// Spot par pahunch kar /sethome — iske baad har death/restart par /home se seedha yahin.
+function askSetFarmerHome() {
+  if (!xpFarmerOn || xpHomeReady || !bot || !bot.entity) return;
+  if (!atFarmerSpot(bot.entity.position, 3, 3)) return;
+  if (Date.now() - xpHomeAskedAt < 60000) return;
+  xpHomeAskedAt = Date.now();
+  log('xp farmer: spot par hoon — /sethome bhej raha hoon');
+  try { bot.chat('/sethome'); } catch (e) { return; }
+  setTimeout(() => {
+    if (!xpFarmerOn || xpHomeReady || !bot || !bot.entity) return;
+    if (!atFarmerSpot(bot.entity.position, 4, 4)) return;
+    if (xpHomeFailedAt > xpHomeAskedAt) {
+      log('xp farmer: /sethome fail hua — home ke bina hi spot par rahunga');
+      return;
+    }
+    xpHomeReady = true;
+    xpHomeSetAt = Date.now();
+    saveState();
+    log('xp farmer: /home ready — agli baar seedha spot par aayega');
+  }, 4000);
+}
+
+async function goFarmerHome(gen) {
+  if (!xpHomeReady || !bot || !bot.entity) return false;
+  if (atFarmerSpot(bot.entity.position, 3, 3)) return true;
+  log('xp farmer: /home se spot par ja raha hoon');
+  try { bot.chat('/home'); } catch (e) { return false; }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 9000) {
+    await sleep(400);
+    if (!bot || !bot.entity || gen !== xpFarmerGen || !xpFarmerOn) return false;
+    if (atFarmerSpot(bot.entity.position, 5, 3)) {
+      log(`xp farmer: /home se spot par pahunch gaya at ${bot.entity.position.floored()}`);
+      return true;
+    }
+  }
+  log('xp farmer: /home ne spot par nahi bheja — chal kar ja raha hoon');
+  xpHomeReady = false;
+  saveState();
+  return false;
+}
+
 async function runXpFarmer(gen) {
   if (!bot || !bot.entity) return;
   startSneakKeeper();
   const target = new Vec3(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z);
   log(`xp farmer: ${XP_FARMER.name} ko ${XP_FARMER.x},${XP_FARMER.y},${XP_FARMER.z} pe le ja raha hoon`);
   queueChat(`Xp farmer on: ${XP_FARMER.name} ${Math.round(XP_FARMER.x)},${XP_FARMER.y},${Math.round(XP_FARMER.z)} pe shift (crouch) me khada rahega.`);
-  await marchTo(target, gen);
+  let arrived = atFarmerSpot(bot.entity.position);
+  if (arrived) log('xp farmer: pehle se spot par hoon');
+  if (!arrived) arrived = await goFarmerHome(gen);
+  if (!arrived && gen === xpFarmerGen && xpFarmerOn) await marchTo(target, gen);
   if (gen !== xpFarmerGen || !xpFarmerOn) return;
   const p0 = bot.entity.position;
-  const near = Math.hypot(p0.x - XP_FARMER.x, p0.z - XP_FARMER.z) < 3;
+  const near = atFarmerSpot(p0);
   log(`xp farmer: loop start (spot pe ${near ? 'pahunch gaya' : 'nahi pahunch paya, wahin se loop'})`);
+  if (near) askSetFarmerHome();
 
   let lastLook = 0;
   while (gen === xpFarmerGen && xpFarmerOn) {
@@ -3433,13 +3508,14 @@ async function runXpFarmer(gen) {
     try {
       const p = bot.entity.position;
       const away = Math.hypot(p.x - XP_FARMER.x, p.z - XP_FARMER.z);
-      // Sirf tab chalo jab koi dhakka/knockback spot se hata de.
-      if (away > 8) {
-        log(`xp farmer: spot se ${Math.round(away)} blocks door hoon, wapas chal raha hoon`);
+      const dy = Math.abs(p.y - XP_FARMER.y);
+      // Sirf tab chalo jab koi dhakka/knockback spot se hata de (x/z ya y).
+      if (away > 8 || dy > 8) {
+        log(`xp farmer: spot se ${Math.round(away)} blocks / ${Math.round(dy)} y door hoon, wapas chal raha hoon`);
         await marchTo(new Vec3(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z), gen);
-      } else if (away > 1.6 && ensurePathfinder()) {
+      } else if ((away > 1.6 || dy > 2) && ensurePathfinder()) {
         try {
-          await gotoGoal(new pathfinderLib.goals.GoalNear(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 1), 12000);
+          await gotoGoal(new pathfinderLib.goals.GoalNear(XP_FARMER.x, XP_FARMER.y, XP_FARMER.z, 1), 15000);
         } catch (e) {}
       }
 
@@ -3451,6 +3527,25 @@ async function runXpFarmer(gen) {
       bot.setControlState('jump', false);
       bot.setControlState('sprint', false);
       bot.setControlState('sneak', true);
+
+      // Paas ka mob khud maaro (bina hilne) — farm par zinda rehne ke liye.
+      try {
+        if (Date.now() - farmerAttackAt > 600) {
+          const mob = Object.values(bot.entities)
+            .filter((e) => e && e !== bot.entity && e.position)
+            .filter((e) => /^(zombie|skeleton|stray|husk|drowned|spider|cave_spider|witch|slime|magma_cube|blaze|piglin)$/.test(e.name || ''))
+            .map((e) => ({ e, d: e.position.distanceTo(bot.entity.position) }))
+            .filter((x) => x.d < 3.2)
+            .sort((a, b) => a.d - b.d)[0];
+          if (mob) {
+            farmerAttackAt = Date.now();
+            if (!bestWeapon()) void equipBestWeapon();
+            bot.lookAt(mob.e.position.offset(0, 1.2, 0), true).catch(() => {});
+            bot.attack(mob.e);
+          }
+        }
+      } catch (e) {}
+      if (atFarmerSpot(bot.entity.position, 3, 3)) askSetFarmerHome();
 
       // Anti-AFK: position badle bina sirf gardan ghumao + haath hilao.
       if (Date.now() - lastLook > 25000 + Math.random() * 10000) {
@@ -5483,8 +5578,30 @@ function connect() {
     }, 9000);
   });
 
+  // Server ne khud teleport kiya (/tp, /home, respawn) — pathfinder purane goal
+  // ki taraf wapas na bhage, warna spot par aaya bot chala jata hai.
+  bot.on('forcedMove', () => {
+    try { if (bot && bot.pathfinder) bot.pathfinder.setGoal(null); } catch (e) {}
+    clearMoveControls();
+    if (bot && bot.entity) {
+      bot.entity.velocity = new Vec3(0, 0, 0);
+    }
+    if (xpFarmerOn) setTimeout(() => askSetFarmerHome(), 1500);
+  });
+
   bot.on('chat', (username, message) => handleChat(username, message, false));
   bot.on('whisper', (username, message) => handleChat(username, message, true));
+
+  // /sethome /home ke server jawab log karo (farmer ko debug karna aasan ho).
+  bot.on('message', (m) => {
+    if (!xpFarmerOn) return;
+    const s = m.toString().trim();
+    if (!s || !/home|sethome/i.test(s)) return;
+    log(`xp farmer: server msg: ${s.slice(0, 140)}`);
+    if (/(permission|not allowed|cannot|can't|can not|no home|not found|invalid|maximum|limit|already|unknown)/i.test(s)) {
+      xpHomeFailedAt = Date.now();
+    }
+  });
 
   bot.on('goal_reached', () => {
     if (currentTask) log(`task ${currentTask.type} goal reached`);
