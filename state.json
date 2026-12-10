@@ -1,5 +1,5 @@
 {
-  "username": "AyaanXBot1",
+  "username": "AyaanXBot3",
   "botNames": [
     "AyaanXBot1",
     "AyaanXBot2",
@@ -8,13 +8,6 @@
   ],
   "xpFarmer": false,
   "xpHomeReady": false,
-  "rotationDueAt": 1796917011622,
-  "grind": {
-    "mode": "mine",
-    "x": -8.345333606529483,
-    "y": 61,
-    "z": -13.485838979732303,
-    "radius": 24,
-    "auto": true
-  }
+  "rotationDueAt": 1796938622155,
+  "grind": null
 }
